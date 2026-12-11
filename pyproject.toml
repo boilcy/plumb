@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plumb-arch"
+version = "0.2.0"
+description = "Lightweight pure-Python architecture conformance engine for multi-artifact repositories"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6,<7"]
+treesitter = ["tree-sitter>=0.23,<1", "tree-sitter-cpp>=0.23,<1"]
+all = ["pyyaml>=6,<7", "tree-sitter>=0.23,<1", "tree-sitter-cpp>=0.23,<1"]
+
+[project.scripts]
+plumb = "plumb.app.cli:main"
+
+[project.urls]
+Repository = "https://github.com/boilcy/plumb"
+Issues = "https://github.com/boilcy/plumb/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<9",
+    "ruff==0.14.14",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["plumb*"]
+
+[tool.setuptools.package-data]
+plumb = ["py.typed"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib"]

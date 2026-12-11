@@ -1,0 +1,123 @@
+[plumb]
+strict_suppressions = true
+
+[[rules]]
+id = "plumb.stdlib_only"
+code = "PLUMB001"
+type = "python.forbid_imports"
+description = "plumb core must stay zero-dependency Python stdlib (optional extras are lazy)"
+under = "src/plumb"
+src_root = "src"
+allow_only_stdlib = true
+allowed_prefixes = ["plumb"]
+eager_only = true
+rationale = "plumb ships as a zero-dependency py3-none-any wheel; optional backends must import lazily."
+fix_hint = "Keep top-level imports in src/plumb stdlib-only and load optional backends inside helper functions."
+
+[[rules]]
+id = "plumb.acyclic"
+code = "PLUMB002"
+type = "python.forbid_import_cycles"
+description = "plumb internal module graph must stay acyclic"
+src_root = "src"
+package_prefix = "plumb"
+fix_hint = "Break the cycle by extracting shared types or helpers into a lower layer (e.g. plumb.core) so imports stay strictly acyclic."
+
+# --- Shearing Layers (strict downward-only imports: L0 -> L1 -> L2 -> L2.5 -> L3 -> L4) ---
+
+[[rules]]
+id = "plumb.layer_l0_version"
+code = "PLUMB003"
+type = "python.forbid_imports"
+description = "L0 Site (_version.py) must not import any plumb package"
+under = "src/plumb"
+src_root = "src"
+include_globs = ["src/plumb/_version.py"]
+forbidden_prefixes = ["plumb"]
+fix_hint = "Keep src/plumb/_version.py self-contained with only literals/stdlib and zero plumb.* imports."
+
+[[rules]]
+id = "plumb.layer_l1_core"
+code = "PLUMB004"
+type = "python.forbid_imports"
+description = "L1 Structure (core/) must not depend on extractors, derived, rules, app, or testing"
+under = "src/plumb/core"
+src_root = "src"
+forbidden_prefixes = [
+    "plumb.extractors",
+    "plumb.derived",
+    "plumb.rules",
+    "plumb.app",
+    "plumb.testing",
+]
+fix_hint = "Move logic that needs extractors, derived predicates, rules, or CLI wiring up to its own layer, or define a Protocol/dataclass in plumb.core."
+
+[[rules]]
+id = "plumb.layer_l2_extractors"
+code = "PLUMB005"
+type = "python.forbid_imports"
+description = "L2 Services (extractors/) must not depend on derived, rules, app, or testing"
+under = "src/plumb/extractors"
+src_root = "src"
+forbidden_prefixes = [
+    "plumb.derived",
+    "plumb.rules",
+    "plumb.app",
+    "plumb.testing",
+]
+fix_hint = "Keep extractors limited to raw fact emission using plumb.core; move graph aggregation to plumb.derived or checks to plumb.rules."
+
+[[rules]]
+id = "plumb.layer_l2_5_derived"
+code = "PLUMB006"
+type = "python.forbid_imports"
+description = "L2.5 Concepts (derived/) must not depend on rules, app, or testing"
+under = "src/plumb/derived"
+src_root = "src"
+forbidden_prefixes = [
+    "plumb.rules",
+    "plumb.app",
+    "plumb.testing",
+]
+fix_hint = "Keep derived predicates limited to plumb.core and plumb.extractors facts; move violation checks to plumb.rules or wiring to plumb.app."
+
+[[rules]]
+id = "plumb.layer_l3_rules"
+code = "PLUMB007"
+type = "python.forbid_imports"
+description = "L3 Space Plan (rules/) must not depend on app or testing"
+under = "src/plumb/rules"
+src_root = "src"
+forbidden_prefixes = [
+    "plumb.app",
+    "plumb.testing",
+]
+fix_hint = "Depend only on plumb.core, plumb.extractors, and plumb.derived; move CLI/config/reporter wiring to plumb.app and test helpers to plumb.testing."
+
+[[rules]]
+id = "plumb.layer_testing"
+code = "PLUMB008"
+type = "python.forbid_imports"
+description = "testing.py helper must depend only on L1 core"
+under = "src/plumb"
+src_root = "src"
+include_globs = ["src/plumb/testing.py"]
+forbidden_prefixes = [
+    "plumb.extractors",
+    "plumb.derived",
+    "plumb.rules",
+    "plumb.app",
+]
+fix_hint = "Keep src/plumb/testing.py dependent only on plumb.core; pass engine/rule callables in from tests or plumb.app instead of importing higher layers."
+
+[[rules]]
+id = "plumb.docs_links"
+code = "DOC001"
+type = "docs.broken_links"
+fix_hint = "Update or remove the broken relative Markdown link to point to an existing file in this repository."
+
+[[rules]]
+id = "plumb.docs_just"
+code = "DOC002"
+type = "docs.unknown_just_recipes"
+fix_hint = "Replace the unknown 'just <recipe>' reference with a recipe defined in justfile (run 'just --list')."
