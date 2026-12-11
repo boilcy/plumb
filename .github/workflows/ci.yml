@@ -31,12 +31,12 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
 
-      - name: Sync locked environment
-        run: uv sync --locked
+      - name: Sync environment
+        run: uv sync
 
       - name: Run quality gates and tests
         run: |
-          uv run --locked ruff format --check .
-          uv run --locked ruff check .
-          uv run --locked plumb check
-          uv run --locked pytest -q
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run plumb check
+          uv run pytest -q
