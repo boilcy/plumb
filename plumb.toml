@@ -23,7 +23,7 @@ src_root = "src"
 package_prefix = "plumb"
 fix_hint = "Break the cycle by extracting shared types or helpers into a lower layer (e.g. plumb.core) so imports stay strictly acyclic."
 
-# --- Shearing Layers (strict downward-only imports: L0 -> L1 -> L2 -> L2.5 -> L3 -> L4) ---
+# Shearing layers permit imports into lower layers (L4 -> L3 -> L2.5 -> L2 -> L1 -> L0).
 
 [[rules]]
 id = "plumb.layer_l0_version"
