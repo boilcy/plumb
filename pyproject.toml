@@ -28,6 +28,11 @@ dev = [
     "ruff==0.14.14",
 ]
 
+[[tool.uv.index]]
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["plumb*"]
