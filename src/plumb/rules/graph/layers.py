@@ -214,6 +214,8 @@ def make_graph_layers_rule(
             if (src_layer := node_layer.get(edge.src)) is None:
                 continue
             if is_int:
+                if edge.dst == edge.src:
+                    continue
                 dst_layer = node_layer.get(edge.dst)
                 if dst_layer is not None and dst_layer.name not in allowed_map[src_layer.name]:
                     direct_bad.add((edge.src, edge.dst))

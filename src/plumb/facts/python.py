@@ -414,6 +414,9 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
                 for stmt in live_branch:
                     visit(stmt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
                 return
+            for stmt in (*node.body, *node.orelse):
+                visit(stmt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            return
         for child in ast.iter_child_nodes(node):
             visit(child, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
 

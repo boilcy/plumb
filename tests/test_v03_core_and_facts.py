@@ -1012,3 +1012,29 @@ def test_collapse_node_and_markdown_link_titles_and_angle_brackets(tmp_path: Pat
     )
     md = extract_markdown(inv.get("README.md"), inv)  # type: ignore[arg-type]
     assert [lk.raw_target for lk in md.links] == ["missing.md", "ok.md", "sub/my doc.md"]
+
+
+def test_python_if_elif_test_not_double_visited_facts(tmp_path: Path) -> None:
+    src = """\
+import typing as t
+
+if eval("1"):
+    pass
+elif eval("2"):
+    pass
+if isinstance(x, t.Any):
+    pass
+"""
+    inv = _build_inventory(tmp_path, {"src/pkg/mod.py": src})
+    mod = _MiniFactReader(inv).query(PYTHON_MODULE, "src/pkg/mod.py")
+    assert [(c.line, c.col, c.callee) for c in mod.calls] == [
+        (3, 4, "eval"),
+        (5, 6, "eval"),
+        (7, 4, "isinstance"),
+    ]
+    assert [
+        (r.line, r.col, r.module, r.eager, r.in_type_checking) for r in mod.typing_any_refs
+    ] == [
+        (7, 18, "typing", True, False),
+    ]
+    assert mod.string_constants == ((3, "1"), (5, "2"))

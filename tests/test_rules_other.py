@@ -571,3 +571,45 @@ def test_value_parity_skips_unchecked_out_sparse_sources(tmp_path: Path) -> None
         options=RunOptions(scan=ScanOptions(sparse_roots=("pkg_a",))),
     )
     assert res.ok and res.diagnostics == ()
+
+
+def test_python_if_elif_test_no_duplicate_rule_diagnostics(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/mod.py": (
+                "import typing as t\n"
+                "\n"
+                "if eval('1'):\n"
+                "    pass\n"
+                "elif eval('2'):\n"
+                "    pass\n"
+                "if isinstance(x, t.Any):\n"
+                "    pass\n"
+            )
+        },
+    )
+    r_calls = _run(
+        repo,
+        "python.forbid_calls",
+        id="c.if",
+        code="CALL_IF",
+        calls=["eval"],
+    )
+    assert_diagnostics(
+        r_calls,
+        [
+            ("CALL_IF", "src/pkg/mod.py:3", "eval"),
+            ("CALL_IF", "src/pkg/mod.py:5", "eval"),
+        ],
+    )
+
+    r_any = _run(
+        repo,
+        "graph.forbid",
+        id="f.if_any",
+        code="ANY_IF",
+        src_roots=["src"],
+        to=["typing.Any"],
+    )
+    assert_diagnostics(r_any, [("ANY_IF", "src/pkg/mod.py:7", "typing.Any")])

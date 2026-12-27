@@ -417,6 +417,37 @@ def test_graph_acyclic_skips_init_self_edge_for_native_extension(tmp_path: Path)
     assert res.ok and res.diagnostics == ()
 
 
+def test_graph_layers_skips_init_self_edge_for_native_extension(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/__init__.py": "from . import _native_ext\n",
+        },
+    )
+    res = _run_factory(
+        repo,
+        "graph.layers",
+        id="lay.self",
+        code="LAY0",
+        src_roots=["src"],
+        allow_same_layer=False,
+        layers=[{"name": "pkg", "match": ["pkg"]}],
+    )
+    assert res.ok and res.diagnostics == ()
+
+    res_closed = _run_factory(
+        repo,
+        "graph.layers",
+        id="lay.self.closed",
+        code="LAY0C",
+        src_roots=["src"],
+        allow_same_layer=False,
+        closed=True,
+        layers=[{"name": "pkg", "match": ["pkg"]}],
+    )
+    assert res_closed.ok and res_closed.diagnostics == ()
+
+
 def test_graph_forbid_symbol_level_allow_and_allow_only(tmp_path: Path) -> None:
     repo = make_repo(
         tmp_path,
