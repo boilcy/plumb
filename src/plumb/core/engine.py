@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 import hashlib
 from pathlib import Path
@@ -316,7 +317,12 @@ class PlumbEngine:
                 )
 
         is_filtered = code_filter is not None or id_filter is not None
-        active_codes = frozenset(rule.code for rule in active_rules)
+        all_counts = Counter(rule.code for rule in self._rules.values())
+        active_counts = Counter(rule.code for rule in active_rules)
+        fully_covered_codes = frozenset(
+            code for code, count in active_counts.items() if count == all_counts[code]
+        )
+        all_rules_ran = len(active_rules) == len(self._rules)
 
         active_diags: list[Diagnostic] = []
         suppressed_diags: list[Diagnostic] = []
@@ -338,7 +344,7 @@ class PlumbEngine:
             sup
             for idx, sup in enumerate(suppressions)
             if idx not in used_suppressions
-            and (not is_filtered or sup.code == "*" or sup.code in active_codes)
+            and (not is_filtered or all_rules_ran or sup.code in fully_covered_codes)
         )
         if strict_suppressions:
             for sup in unused:
@@ -362,7 +368,7 @@ class PlumbEngine:
             new_diags, frozen_diags, resolved_entries = apply_baseline(
                 active_diags,
                 baseline,
-                active_codes=active_codes if is_filtered else None,
+                active_codes=fully_covered_codes if (is_filtered and not all_rules_ran) else None,
             )
             active_diags = list(new_diags)
 

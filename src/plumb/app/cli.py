@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 from plumb._version import __version__
-from plumb.app.config import load_config_into_engine
+from plumb.app.config import load_config_into_engine, load_scan_config
 from plumb.app.reporters import format_json, format_sarif, format_text, result_passes
 from plumb.core.engine import FactStore, PlumbConfigError, PlumbEngine
 from plumb.core.scanner import scan_repo
@@ -341,18 +341,12 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     if not repo_root.is_dir():
         raise PlumbConfigError(f"Repository root is not a directory: {repo_root}")
 
-    engine, factories = _default_engine_and_factories()
-    loaded = load_config_into_engine(
-        engine,
-        repo_root,
-        config_path=args.config,
-        rule_factories=factories,
-    )
+    scan_cfg = load_scan_config(repo_root, config_path=args.config)
     inventory = scan_repo(
         repo_root,
-        exclude_dirs=loaded.exclude_dirs,
-        extra_exclude_dirs=loaded.extra_exclude_dirs,
-        detect_sparse=loaded.detect_sparse,
+        exclude_dirs=scan_cfg.exclude_dirs,
+        extra_exclude_dirs=scan_cfg.extra_exclude_dirs,
+        detect_sparse=scan_cfg.detect_sparse,
     )
     store = FactStore(inventory, {PYTHON_MODULE_EXTRACTOR.id: PYTHON_MODULE_EXTRACTOR}, {})
     graph = build_python_import_graph(

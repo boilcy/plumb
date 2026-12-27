@@ -9,7 +9,7 @@ from plumb.app.builtin import (
     BUILTIN_RULE_FACTORIES,
     build_default_engine,
 )
-from plumb.app.config import LoadedConfig, load_config_into_engine
+from plumb.app.config import LoadedConfig, ScanConfig, load_config_into_engine, load_scan_config
 from plumb.app.reporters import format_json, format_sarif, format_text
 from plumb.core.baseline import (
     BASELINE_SCHEMA_VERSION,
@@ -70,6 +70,7 @@ __all__ = [
     "Rule",
     "RuleStats",
     "RunResult",
+    "ScanConfig",
     "Severity",
     "Suppression",
     "ViolationBaseline",
@@ -90,6 +91,7 @@ __all__ = [
     "format_text",
     "load_baseline",
     "load_config_into_engine",
+    "load_scan_config",
     "repo_rule",
     "run_rules",
     "save_baseline",

@@ -30,6 +30,16 @@ _OPTIONAL_RULE_META = ("description", "rationale", "fix_hint")
 
 
 @dataclass(frozen=True, slots=True)
+class ScanConfig:
+    """Scan-only settings loaded from plumb.toml without executing plugins or rules."""
+
+    config_path: Path | None
+    exclude_dirs: tuple[str, ...] | None
+    extra_exclude_dirs: tuple[str, ...]
+    detect_sparse: bool
+
+
+@dataclass(frozen=True, slots=True)
 class LoadedConfig:
     """Normalized settings loaded from plumb.toml (or defaults when absent)."""
 
@@ -316,26 +326,13 @@ def _parse_suppressions(raw_list: Any) -> tuple[Suppression, ...]:
     return tuple(out)
 
 
-def load_config_into_engine(
-    engine: PlumbEngine,
-    repo_root: Path,
-    *,
-    config_path: Path | None = None,
-    rule_factories: Mapping[str, Callable[..., Rule]] = _EMPTY_FACTORIES,
-) -> LoadedConfig:
-    """Load plumb.toml settings, plugins, declarative rules, and suppressions into engine."""
-    resolved_root = repo_root.resolve()
+def _read_config_tables(
+    resolved_root: Path,
+    config_path: Path | None,
+) -> tuple[Path | None, dict[str, Any], dict[str, Any]]:
     resolved_config = _resolve_config_path(resolved_root, config_path)
     if resolved_config is None:
-        return LoadedConfig(
-            config_path=None,
-            exclude_dirs=None,
-            extra_exclude_dirs=(),
-            strict_suppressions=False,
-            detect_sparse=False,
-            suppressions=(),
-            plugins=(),
-        )
+        return None, {}, {}
 
     try:
         raw = tomllib.loads(resolved_config.read_text(encoding="utf-8"))
@@ -356,6 +353,13 @@ def load_config_into_engine(
     if unknown_plumb:
         raise PlumbConfigError(f"Unknown key(s) in [plumb]: {', '.join(unknown_plumb)}")
 
+    return resolved_config, raw, plumb_tbl
+
+
+def _parse_scan_config(
+    resolved_config: Path | None,
+    plumb_tbl: Mapping[str, Any],
+) -> ScanConfig:
     exclude_dirs = (
         _parse_str_list(plumb_tbl, "exclude_dirs", context="[plumb]")
         if "exclude_dirs" in plumb_tbl
@@ -366,13 +370,61 @@ def load_config_into_engine(
         if "extra_exclude_dirs" in plumb_tbl
         else ()
     )
+    detect_sparse = _parse_bool(plumb_tbl, "detect_sparse", default=False, context="[plumb]")
+    return ScanConfig(
+        config_path=resolved_config,
+        exclude_dirs=exclude_dirs,
+        extra_exclude_dirs=extra_exclude_dirs,
+        detect_sparse=detect_sparse,
+    )
+
+
+def load_scan_config(
+    repo_root: Path,
+    *,
+    config_path: Path | None = None,
+) -> ScanConfig:
+    """Load [plumb] scan settings without importing plugins or instantiating rules."""
+    resolved_root = repo_root.resolve()
+    resolved_config, _raw, plumb_tbl = _read_config_tables(resolved_root, config_path)
+    if resolved_config is None:
+        return ScanConfig(
+            config_path=None,
+            exclude_dirs=None,
+            extra_exclude_dirs=(),
+            detect_sparse=False,
+        )
+    return _parse_scan_config(resolved_config, plumb_tbl)
+
+
+def load_config_into_engine(
+    engine: PlumbEngine,
+    repo_root: Path,
+    *,
+    config_path: Path | None = None,
+    rule_factories: Mapping[str, Callable[..., Rule]] = _EMPTY_FACTORIES,
+) -> LoadedConfig:
+    """Load plumb.toml settings, plugins, declarative rules, and suppressions into engine."""
+    resolved_root = repo_root.resolve()
+    resolved_config, raw, plumb_tbl = _read_config_tables(resolved_root, config_path)
+    if resolved_config is None:
+        return LoadedConfig(
+            config_path=None,
+            exclude_dirs=None,
+            extra_exclude_dirs=(),
+            strict_suppressions=False,
+            detect_sparse=False,
+            suppressions=(),
+            plugins=(),
+        )
+
+    scan = _parse_scan_config(resolved_config, plumb_tbl)
     plugins = (
         _parse_str_list(plumb_tbl, "plugins", context="[plumb]") if "plugins" in plumb_tbl else ()
     )
     strict_suppressions = _parse_bool(
         plumb_tbl, "strict_suppressions", default=False, context="[plumb]"
     )
-    detect_sparse = _parse_bool(plumb_tbl, "detect_sparse", default=False, context="[plumb]")
 
     factories = dict(rule_factories)
     for plugin_spec in plugins:
@@ -394,11 +446,11 @@ def load_config_into_engine(
     suppressions = _parse_suppressions(raw.get("suppressions", []))
 
     return LoadedConfig(
-        config_path=resolved_config,
-        exclude_dirs=exclude_dirs,
-        extra_exclude_dirs=extra_exclude_dirs,
+        config_path=scan.config_path,
+        exclude_dirs=scan.exclude_dirs,
+        extra_exclude_dirs=scan.extra_exclude_dirs,
         strict_suppressions=strict_suppressions,
-        detect_sparse=detect_sparse,
+        detect_sparse=scan.detect_sparse,
         suppressions=suppressions,
         plugins=plugins,
     )

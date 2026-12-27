@@ -288,3 +288,41 @@ def test_apply_baseline_scopes_resolved_entries_to_active_codes(tmp_path: Path) 
     assert res_by_id.ok
     assert len(res_by_id.frozen) == 1
     assert res_by_id.resolved_baseline == ()
+
+
+def test_shared_rule_code_baseline_not_falsely_resolved_under_only_ids(tmp_path: Path) -> None:
+    root = make_repo(tmp_path, {"src/a.py": "bad\n"})
+
+    @extractor("test.shared_raw", version="1", suffixes=(".py",))
+    def raw_ext(entry: FileEntry, _inv: Inventory) -> str:
+        return entry.read_text()
+
+    @file_rule("r1", code="S001", extractor_id="test.shared_raw")
+    def r1_clean(_entry: FileEntry, _text: str, _store: FactStore) -> list[Diagnostic]:
+        return []
+
+    @file_rule("r2", code="S001", extractor_id="test.shared_raw")
+    def r2_emitting(entry: FileEntry, text: str, _store: FactStore) -> list[Diagnostic]:
+        if "bad" in text:
+            return [Diagnostic("S001", entry.rel_path, "shared issue", line=1)]
+        return []
+
+    engine = PlumbEngine()
+    engine.register_extractor(raw_ext)
+    engine.register_rule(r1_clean)
+    engine.register_rule(r2_emitting)
+
+    baseline = baseline_from_diagnostics(engine.run(root).diagnostics)
+    assert len(baseline.entries) == 1
+
+    # Running only r1 (clean) while r2 (emitting) did not run must NOT mark S001 resolved.
+    res_partial = engine.run(root, baseline=baseline, only_ids=["r1"])
+    assert res_partial.ok
+    assert res_partial.frozen == ()
+    assert res_partial.resolved_baseline == ()
+
+    # Fixing the file and running all S001 rules reports S001 as resolved.
+    (root / "src/a.py").write_text("ok\n", encoding="utf-8")
+    res_full_code = engine.run(root, baseline=baseline, only_codes=["S001"])
+    assert res_full_code.ok
+    assert [(e.code, e.path) for e in res_full_code.resolved_baseline] == [("S001", "src/a.py")]

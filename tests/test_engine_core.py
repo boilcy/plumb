@@ -241,12 +241,11 @@ def test_strict_suppressions_scoped_under_only_codes_and_only_ids(tmp_path: Path
         strict_suppressions=True,
         only_codes=["E001"],
     )
-    assert {s.code for s in by_code.unused_suppressions} == {"E001", "*"}
+    assert {s.code for s in by_code.unused_suppressions} == {"E001"}
     assert_diagnostics(
         by_code,
         [
             (UNUSED_SUPPRESSION_CODE, "src/stale1.py", "'E001'"),
-            (UNUSED_SUPPRESSION_CODE, "src/stale_any.py", "'*'"),
         ],
     )
 
@@ -257,13 +256,124 @@ def test_strict_suppressions_scoped_under_only_codes_and_only_ids(tmp_path: Path
         strict_suppressions=True,
         only_ids=["r.two"],
     )
-    assert {s.code for s in by_id.unused_suppressions} == {"E002", "*"}
+    assert {s.code for s in by_id.unused_suppressions} == {"E002"}
     assert_diagnostics(
         by_id,
         [
             (UNUSED_SUPPRESSION_CODE, "src/stale2.py", "'E002'"),
-            (UNUSED_SUPPRESSION_CODE, "src/stale_any.py", "'*'"),
         ],
+    )
+
+    # Unfiltered run checks all suppressions including wildcard "*".
+    unfiltered = run_rules(
+        root,
+        [rule_one, rule_two],
+        suppressions=sups,
+        strict_suppressions=True,
+    )
+    assert {s.code for s in unfiltered.unused_suppressions} == {"E001", "E002", "*"}
+
+
+def test_wildcard_suppression_not_false_positive_when_filtered(tmp_path: Path) -> None:
+    root = make_repo(tmp_path, {"src/a.py": "bad\n"})
+
+    @repo_rule("r.e1", code="E001")
+    def rule_e1(store: FactStore) -> list[Diagnostic]:
+        store.iter_files()
+        return []
+
+    @repo_rule("r.e2", code="E002")
+    def rule_e2(store: FactStore) -> list[Diagnostic]:
+        return [Diagnostic("E002", f.rel_path, "e2 hit", line=1) for f in store.iter_files()]
+
+    active_wildcard = [Suppression(code="*", path_glob="src/a.py", reason="used by E002")]
+
+    # Filtered to E001 or an unmatched code must NOT flag wildcard suppression as unused.
+    res_e1 = run_rules(
+        root,
+        [rule_e1, rule_e2],
+        suppressions=active_wildcard,
+        strict_suppressions=True,
+        only_codes=["E001"],
+    )
+    assert res_e1.ok
+    assert res_e1.unused_suppressions == ()
+    assert res_e1.diagnostics == ()
+
+    res_none = run_rules(
+        root,
+        [rule_e1, rule_e2],
+        suppressions=active_wildcard,
+        strict_suppressions=True,
+        only_codes=["NO_SUCH_RULE"],
+    )
+    assert res_none.ok
+    assert res_none.unused_suppressions == ()
+    assert res_none.diagnostics == ()
+
+    # Unfiltered run accepts active wildcard (used by E002) and catches genuinely unused "*".
+    res_full_ok = run_rules(
+        root,
+        [rule_e1, rule_e2],
+        suppressions=active_wildcard,
+        strict_suppressions=True,
+    )
+    assert res_full_ok.ok
+    assert len(res_full_ok.suppressed) == 1
+    assert res_full_ok.unused_suppressions == ()
+
+    stale_wildcard = [Suppression(code="*", path_glob="src/never.py", reason="stale")]
+    res_full_stale = run_rules(
+        root,
+        [rule_e1, rule_e2],
+        suppressions=[*active_wildcard, *stale_wildcard],
+        strict_suppressions=True,
+    )
+    assert_diagnostics(
+        res_full_stale,
+        [(UNUSED_SUPPRESSION_CODE, "src/never.py", "'*'")],
+    )
+
+
+def test_shared_rule_code_suppression_guarded_under_only_ids(tmp_path: Path) -> None:
+    root = make_repo(tmp_path, {"src/a.py": "bad\n"})
+
+    @repo_rule("r1", code="S001")
+    def rule_clean(store: FactStore) -> list[Diagnostic]:
+        store.iter_files()
+        return []
+
+    @repo_rule("r2", code="S001")
+    def rule_emitting(store: FactStore) -> list[Diagnostic]:
+        return [Diagnostic("S001", f.rel_path, "shared hit", line=1) for f in store.iter_files()]
+
+    sup_active = [Suppression(code="S001", path_glob="src/a.py", reason="used by r2")]
+    sup_stale = [Suppression(code="S001", path_glob="src/gone.py", reason="stale")]
+
+    # Running only r1 does not cover all S001 rules -> must NOT emit false PLUMB900.
+    partial = run_rules(
+        root,
+        [rule_clean, rule_emitting],
+        suppressions=sup_active,
+        strict_suppressions=True,
+        only_ids=["r1"],
+    )
+    assert partial.ok
+    assert partial.unused_suppressions == ()
+    assert partial.diagnostics == ()
+
+    # Running all S001 rules via only_codes=["S001"] covers S001 fully and catches stale entries.
+    full_code = run_rules(
+        root,
+        [rule_clean, rule_emitting],
+        suppressions=[*sup_active, *sup_stale],
+        strict_suppressions=True,
+        only_codes=["S001"],
+    )
+    assert len(full_code.suppressed) == 1
+    assert_diagnostics(
+        full_code,
+        [(UNUSED_SUPPRESSION_CODE, "src/gone.py", "'S001'")],
     )
 
 

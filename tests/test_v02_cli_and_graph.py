@@ -182,6 +182,50 @@ def test_cli_graph_loads_plumb_toml_exclusions_and_explicit_config(
     assert "config error" in capsys.readouterr().err
 
 
+def test_cli_graph_does_not_execute_plugins_or_instantiate_rules(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel = tmp_path / "plugin_executed.flag"
+    repo = make_repo(
+        tmp_path,
+        {
+            "plumb.toml": """\
+[plumb]
+extra_exclude_dirs = ["generated"]
+plugins = ["boom_plugin.py", "missing_plugin.py"]
+
+[[rules]]
+id = "custom.rule"
+code = "CUST001"
+type = "nonexistent.custom_factory"
+""",
+            "boom_plugin.py": (
+                f"from pathlib import Path\n"
+                f"Path({str(sentinel)!r}).write_text('ran', encoding='utf-8')\n"
+                f"raise RuntimeError('must not execute')\n"
+            ),
+            "bad_key.toml": "[plumb]\nunknown_option = true\n",
+            "src/demo/__init__.py": "",
+            "src/demo/core.py": "VALUE = 1\n",
+            "src/demo/app.py": "from demo.core import VALUE\n",
+            "src/demo/generated/__init__.py": "",
+            "src/demo/generated/stub.py": "from demo.core import VALUE\n",
+        },
+    )
+
+    assert main(["graph", str(repo), "--package-prefix", "demo"]) == 0
+    out = capsys.readouterr().out
+    assert "demo.app" in out
+    assert "demo.core" in out
+    assert "demo.generated.stub" not in out
+    assert not sentinel.exists()
+
+    # Unknown [plumb] keys are still rejected cleanly.
+    assert main(["graph", str(repo), "--config", "bad_key.toml"]) == 2
+    assert "Unknown key(s) in [plumb]" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # plumb check --audit-rules (Reflexion Absence PLUMB901)
 # ---------------------------------------------------------------------------

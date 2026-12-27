@@ -170,7 +170,7 @@ def sanitize_cpp(source: str) -> str:
                 else:
                     out.append(" ")
                 i += 1
-            if saw_newline and line_state != 2:
+            if saw_newline:
                 line_state = 0
             continue
 

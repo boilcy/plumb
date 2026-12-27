@@ -408,3 +408,10 @@ def test_cpp_rules_invalid_regex_raises_config_error() -> None:
         make_cpp_forbid_includes_rule("r.bad_inc", "CPP999", forbidden_patterns=("[unclosed",))
     with pytest.raises(PlumbConfigError, match="forbidden_bases"):
         make_cpp_forbid_base_classes_rule("r.bad_base", "CPP998", forbidden_bases=("re:[unclosed",))
+
+
+def test_sanitize_cpp_resets_include_state_after_multiline_block_comment() -> None:
+    source = '#include <v> /*\n*/ const char* s = "class Fake : public Bad {};";\n'
+    includes, classes = extract_cpp_lexical(source)
+    assert includes == (CppInclude(line=1, header="v", is_system=True),)
+    assert classes == ()
