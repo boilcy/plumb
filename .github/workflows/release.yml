@@ -52,7 +52,7 @@ jobs:
         run: |
           uv run ruff format --check .
           uv run ruff check .
-          uv run plumb check --audit-rules --fail-on warning
+          uv run plumb check --fail-on warning
           uv run pytest -q
 
       - name: Build wheel and sdist
@@ -67,7 +67,10 @@ jobs:
         run: |
           whl=(dist/plumb_arch-*.whl)
           uv run --isolated --no-project --with "${whl[0]}" plumb --version
-          uv run --isolated --no-project --with "${whl[0]}" plumb check --audit-rules --fail-on warning
+          uv run --isolated --no-project --with "${whl[0]}" plumb check --fail-on warning
+          uv run --isolated --no-project --with "${whl[0]}" plumb list-rules
+          uv run --isolated --no-project --with "${whl[0]}" plumb scan --show-files
+          uv run --isolated --no-project --with "${whl[0]}" plumb graph --collapse 2
 
       - name: Upload dry-run artifacts
         if: github.event_name == 'workflow_dispatch'
