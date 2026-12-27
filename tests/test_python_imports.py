@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from plumb.derived.graph import (
     PYTHON_IMPORT_GRAPH_DERIVED,
     PythonImportGraph,
     build_python_import_graph,
     find_cycles,
 )
-from plumb.core.engine import FactStore, PlumbEngine, run_rules
+from plumb.core.engine import FactStore, PlumbConfigError, PlumbEngine, run_rules
 from plumb.extractors.python import (
     PYTHON_MODULE_EXTRACTOR,
     PythonImport,
@@ -69,11 +71,17 @@ else:
 def helper() -> None:
     import mod_in_func
 
+    class LocalClass:
+        import mod_in_local_class
+
 async def ahelper() -> None:
     from mod_in_async import Baz
 
 class Box(dict[str, int], typing.Protocol):
     import mod_in_class
+
+    def method(self) -> None:
+        import mod_in_method
 
 __all__ = ["Box"]
 """
@@ -106,15 +114,21 @@ __all__ = ["Box"]
     assert by_mod["mod_in_func"].eager is False
     assert by_mod["mod_in_func"].in_type_checking is False
 
+    assert by_mod["mod_in_local_class"].eager is False
+    assert by_mod["mod_in_local_class"].in_type_checking is False
+
     assert by_mod["mod_in_async"].eager is False
     assert by_mod["mod_in_async"].in_type_checking is False
 
-    assert by_mod["mod_in_class"].eager is False
+    assert by_mod["mod_in_class"].eager is True
     assert by_mod["mod_in_class"].in_type_checking is False
 
-    assert len(fact.classes) == 1
-    assert fact.classes[0].name == "Box"
-    assert fact.classes[0].bases == ("dict[str, int]", "typing.Protocol")
+    assert by_mod["mod_in_method"].eager is False
+    assert by_mod["mod_in_method"].in_type_checking is False
+
+    assert len(fact.classes) == 2
+    box_cls = next(cls for cls in fact.classes if cls.name == "Box")
+    assert box_cls.bases == ("dict[str, int]", "typing.Protocol")
 
     assert len(fact.comments) == 1
     assert fact.comments[0].line == 1
@@ -130,6 +144,9 @@ if TYPE_CHECKING:
 
 def fn():
     __all__ = ["local"]
+
+class C:
+    __all__ = ["class_attr"]
 """
     fact = _extract_single(tmp_path, "pkg/no_all.py", src)
     assert fact.has_dunder_all is False
@@ -521,6 +538,53 @@ def test_forbid_symbols_rule(tmp_path: Path) -> None:
             ("SYM001", "src/bad.py:7", "pixi"),
         ],
     )
+
+
+def test_forbid_symbols_typing_any_attribute_and_alias_forms(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/clean.py": (
+                "import typing\n"
+                "import other_mod\n"
+                "x: typing.Optional[int] = None\n"
+                "y: other_mod.Any = 1\n"
+            ),
+            "src/direct.py": ("import typing\nx: typing.Any = 1\n"),
+            "src/aliased.py": (
+                "import typing as t\n"
+                "import typing_extensions as te\n"
+                "import typing_extensions\n"
+                "def fn(a: t.Any) -> list[te.Any]:\n"
+                "    z: typing_extensions.Any = a\n"
+                "    return [z]\n"
+            ),
+        },
+    )
+    rule = make_forbid_symbols_rule(
+        id="no-any",
+        code="SYM002",
+        under="src",
+        forbid_typing_any=True,
+    )
+    result = run_rules(repo, [rule], extractors=[PYTHON_MODULE_EXTRACTOR])
+    assert_diagnostics(
+        result,
+        [
+            ("SYM002", "src/aliased.py:4", "t.Any"),
+            ("SYM002", "src/aliased.py:4", "te.Any"),
+            ("SYM002", "src/aliased.py:5", "typing_extensions.Any"),
+            ("SYM002", "src/direct.py:2", "typing.Any"),
+        ],
+    )
+    assert [(d.line, d.column) for d in result.diagnostics] == [(4, 11), (4, 26), (5, 8), (2, 4)]
+
+
+def test_python_rules_invalid_regex_raises_config_error() -> None:
+    with pytest.raises(PlumbConfigError, match="allow_patterns"):
+        make_forbid_comments_rule("r.bad_cmt", "CMT999", allow_patterns=("[unclosed",))
+    with pytest.raises(PlumbConfigError, match="forbidden_string_patterns"):
+        make_forbid_symbols_rule("r.bad_sym", "SYM999", forbidden_string_patterns=("[unclosed",))
 
 
 def test_rule_factories_registry_and_engine_wiring(tmp_path: Path) -> None:

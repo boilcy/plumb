@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from plumb.core.engine import FactStore
-from plumb.core.types import Diagnostic, Rule, match_posix_glob
+from plumb.core.types import Diagnostic, PlumbConfigError, Rule, match_posix_glob
 from plumb.extractors.structured import TomlFact
 
 _DEFAULT_DEP_POLICY_GLOBS: tuple[str, ...] = ("**/pyproject.toml", "**/pixi.toml")
@@ -189,7 +189,7 @@ def _compile_regex(pattern: str, *, param_name: str) -> re.Pattern[str]:
     try:
         return re.compile(pattern)
     except re.error as exc:
-        raise ValueError(f"invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
+        raise PlumbConfigError(f"invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
 
 
 def make_dep_policy_rule(
@@ -376,7 +376,7 @@ def make_entry_points_rule(
 ) -> Rule:
     """Create a rule validating Python entry-point registrations across pyproject.toml files."""
     if not isinstance(group, str) or not group.strip():
-        raise ValueError("group must be a non-empty string")
+        raise PlumbConfigError("group must be a non-empty string")
     norm_group = group.strip()
     inc_globs = tuple(include_globs) if include_globs else ("**/pyproject.toml",)
     exc_globs = tuple(exclude_globs)

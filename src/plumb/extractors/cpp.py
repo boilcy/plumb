@@ -4,19 +4,32 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 from typing import Any, Literal
 
 from plumb.core.engine import extractor
 from plumb.core.types import FileEntry, Inventory
 
-CPP_SUFFIXES: tuple[str, ...] = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx")
+CPP_SUFFIXES: tuple[str, ...] = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".inl",
+    ".ipp",
+    ".tpp",
+)
 
 _RAW_STRING_PREFIXES: tuple[str, ...] = ('u8R"', 'uR"', 'UR"', 'LR"', 'R"')
 _BASE_SPECIFIER_KEYWORDS: frozenset[str] = frozenset({"public", "protected", "private", "virtual"})
 _ATTR_MACRO_KEYWORDS: frozenset[str] = frozenset({"__attribute__", "__declspec", "alignas"})
 
-_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*(<([^>\n]+)>|"([^"\n]+)")')
+_INCLUDE_RE = re.compile(r'^\s*(?:#|%:)\s*include\s*(<([^>\n]+)>|"([^"\n]+)")')
 _CLASS_KW_RE = re.compile(r"\b(?:class|struct)\b")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _QUALIFIED_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*")
@@ -80,13 +93,31 @@ def _try_match_raw_string(source: str, idx: int) -> tuple[int, str] | None:
     return None
 
 
-def _sanitize_cpp(source: str) -> str:
+def _match_keyword_spliced(text: str, pos: int, keyword: str) -> int | None:
+    """Match ``keyword`` starting at ``pos`` while allowing ``\\\\\\n`` line continuations."""
+    n = len(text)
+    i = pos
+    for expected in keyword:
+        while i + 1 < n and text[i] == "\\" and text[i + 1] == "\n":
+            i += 2
+        if i >= n or text[i] != expected:
+            return None
+        i += 1
+    probe = i
+    while probe + 1 < n and text[probe] == "\\" and text[probe + 1] == "\n":
+        probe += 2
+    if probe < n and _is_ident_char(text[probe]):
+        return None
+    return i
+
+
+def sanitize_cpp(source: str) -> str:
     """Strip C/C++ comments and mask non-include string/char literals while preserving newlines."""
     text = source.replace("\r\n", "\n").replace("\r", "\n")
     n = len(text)
     out: list[str] = []
     i = 0
-    # line_state: 0=line start, 1=saw '#', 2=saw '#include', 3=code
+    # line_state: 0=line start, 1=saw '#'/'%:', 2=saw '#include'/'%:include', 3=code
     line_state = 0
 
     while i < n:
@@ -96,6 +127,12 @@ def _sanitize_cpp(source: str) -> str:
             out.append("\n")
             line_state = 0
             i += 1
+            continue
+
+        # Backslash line continuation outside comments/strings preserves preprocessor line_state.
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            out.append("\\\n")
+            i += 2
             continue
 
         # Line comment: // ... (respecting trailing '\' line continuation)
@@ -133,7 +170,7 @@ def _sanitize_cpp(source: str) -> str:
                 else:
                     out.append(" ")
                 i += 1
-            if saw_newline:
+            if saw_newline and line_state != 2:
                 line_state = 0
             continue
 
@@ -159,7 +196,7 @@ def _sanitize_cpp(source: str) -> str:
                 if c == "\\" and i + 1 < n:
                     nxt = text[i + 1]
                     if nxt == "\n":
-                        out.append(" \n")
+                        out.append("\\\n" if preserve else " \n")
                     else:
                         out.append(text[i : i + 2] if preserve else "  ")
                     i += 2
@@ -205,7 +242,7 @@ def _sanitize_cpp(source: str) -> str:
                 line_state = 3
             continue
 
-        # Track preprocessor #include lines so #include "..." headers stay intact
+        # Track preprocessor #include / %:include lines so "..." headers stay intact
         if line_state == 0:
             if ch in (" ", "\t", "\v", "\f"):
                 out.append(ch)
@@ -216,6 +253,15 @@ def _sanitize_cpp(source: str) -> str:
                 line_state = 1
                 i += 1
                 continue
+            if ch == "%":
+                colon_idx = i + 1
+                while colon_idx + 1 < n and text[colon_idx] == "\\" and text[colon_idx + 1] == "\n":
+                    colon_idx += 2
+                if colon_idx < n and text[colon_idx] == ":":
+                    out.append(text[i : colon_idx + 1])
+                    line_state = 1
+                    i = colon_idx + 1
+                    continue
             out.append(ch)
             line_state = 3
             i += 1
@@ -226,10 +272,11 @@ def _sanitize_cpp(source: str) -> str:
                 out.append(ch)
                 i += 1
                 continue
-            if text.startswith("include", i) and (i + 7 >= n or not _is_ident_char(text[i + 7])):
-                out.append("include")
+            inc_end = _match_keyword_spliced(text, i, "include")
+            if inc_end is not None:
+                out.append(text[i:inc_end])
                 line_state = 2
-                i += 7
+                i = inc_end
                 continue
             out.append(ch)
             line_state = 3
@@ -240,6 +287,28 @@ def _sanitize_cpp(source: str) -> str:
         i += 1
 
     return "".join(out)
+
+
+_sanitize_cpp = sanitize_cpp
+
+
+def _splice_line_continuations(sanitized: str) -> tuple[str, list[int]]:
+    """Remove ``\\\\\\n`` continuations while tracking physical line break offsets."""
+    out: list[str] = []
+    line_breaks: list[int] = []
+    i = 0
+    n = len(sanitized)
+    while i < n:
+        ch = sanitized[i]
+        if ch == "\\" and i + 1 < n and sanitized[i + 1] == "\n":
+            line_breaks.append(len(out))
+            i += 2
+            continue
+        if ch == "\n":
+            line_breaks.append(len(out))
+        out.append(ch)
+        i += 1
+    return "".join(out), line_breaks
 
 
 def _split_top_level_commas(clause: str) -> list[str]:
@@ -285,7 +354,7 @@ def _normalize_cpp_type(raw: str) -> str:
 
 def _parse_base_clause(clause: str) -> tuple[str, ...]:
     """Parse a C++ base-class clause (after ``:``) into normalized base type names."""
-    sanitized = _sanitize_cpp(clause)
+    sanitized, _ = _splice_line_continuations(sanitize_cpp(clause))
     bases: list[str] = []
     for raw_part in _split_top_level_commas(sanitized):
         part = raw_part.strip()
@@ -470,23 +539,26 @@ def _extract_classes_lexical(sanitized: str, newline_offsets: list[int]) -> list
 
 def extract_cpp_lexical(source: str) -> tuple[tuple[CppInclude, ...], tuple[CppClass, ...]]:
     """Extract C/C++ includes and class definitions using a comment-aware zero-dep scanner."""
-    sanitized = _sanitize_cpp(source)
-    newline_offsets = [idx for idx, ch in enumerate(sanitized) if ch == "\n"]
+    sanitized = sanitize_cpp(source)
+    spliced, line_breaks = _splice_line_continuations(sanitized)
 
     includes: list[CppInclude] = []
-    for lineno, line in enumerate(sanitized.split("\n"), start=1):
-        m = _INCLUDE_RE.match(line)
-        if m is None:
-            continue
-        if m.group(2) is not None:
-            includes.append(CppInclude(line=lineno, header=m.group(2).strip(), is_system=True))
-        elif m.group(3) is not None:
-            includes.append(CppInclude(line=lineno, header=m.group(3).strip(), is_system=False))
+    offset = 0
+    for logical_line in spliced.split("\n"):
+        m = _INCLUDE_RE.match(logical_line)
+        if m is not None:
+            lineno = bisect_right(line_breaks, offset) + 1
+            if m.group(2) is not None:
+                includes.append(CppInclude(line=lineno, header=m.group(2).strip(), is_system=True))
+            elif m.group(3) is not None:
+                includes.append(CppInclude(line=lineno, header=m.group(3).strip(), is_system=False))
+        offset += len(logical_line) + 1
 
-    classes = _extract_classes_lexical(sanitized, newline_offsets)
+    classes = _extract_classes_lexical(spliced, line_breaks)
     return tuple(includes), tuple(classes)
 
 
+@lru_cache(maxsize=1)
 def _load_tree_sitter_parser() -> Any | None:
     """Lazily load ``tree_sitter`` and ``tree_sitter_cpp`` when the optional extra is installed."""
     try:

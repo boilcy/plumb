@@ -11,9 +11,16 @@ import sys
 from plumb.derived.graph import build_python_import_graph, find_cycles
 from plumb.core.engine import FactStore
 from plumb.extractors.python import PythonModuleFact, resolve_import_base_and_members
-from plumb.core.types import Diagnostic, Rule
+from plumb.core.types import Diagnostic, PlumbConfigError, Rule
 
 _STDLIB_MODULES: frozenset[str] = frozenset(sys.stdlib_module_names) | {"__future__"}
+
+
+def _compile_regex(pattern: str, *, param_name: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise PlumbConfigError(f"invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
 
 
 def _matches_prefix(module: str, prefix: str) -> bool:
@@ -449,7 +456,9 @@ def make_forbid_comments_rule(
     """Create a rule that forbids inline `#` comments except line-1 shebangs and allowlists."""
     inc = tuple(include_globs)
     exc = tuple(exclude_globs) + tuple(allow_globs)
-    compiled_allow = tuple(re.compile(pat) for pat in allow_patterns)
+    compiled_allow = tuple(
+        _compile_regex(pat, param_name="allow_patterns") for pat in allow_patterns
+    )
 
     def run(store: FactStore) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
@@ -521,7 +530,10 @@ def make_forbid_symbols_rule(
     bad_names = frozenset(forbidden_class_names)
     bad_suffixes = tuple(forbidden_class_suffixes)
     bad_bases = tuple(forbidden_bases)
-    bad_string_res = tuple(re.compile(pat) for pat in forbidden_string_patterns)
+    bad_string_res = tuple(
+        _compile_regex(pat, param_name="forbidden_string_patterns")
+        for pat in forbidden_string_patterns
+    )
 
     def run(store: FactStore) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
@@ -596,6 +608,19 @@ def make_forbid_symbols_rule(
                                 fix_hint=fix_hint,
                             )
                         )
+                for line, col, ref_name in fact.typing_any_refs:
+                    diags.append(
+                        Diagnostic(
+                            code=code,
+                            path=entry.rel_path,
+                            line=line,
+                            column=col,
+                            message=f"forbidden typing.Any usage ({ref_name})",
+                            rule_id=id,
+                            rationale=rationale,
+                            fix_hint=fix_hint,
+                        )
+                    )
 
             if bad_string_res:
                 for lineno, value in fact.string_constants:

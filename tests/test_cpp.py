@@ -9,15 +9,18 @@ from typing import Any
 
 import pytest
 
-from plumb.core.engine import run_rules
+from plumb.core.engine import PlumbConfigError, run_rules
 from plumb.extractors.cpp import (
     CPP_MODULE_EXTRACTOR,
     CPP_SUFFIXES,
     CppClass,
     CppInclude,
     CppModuleFact,
+    _load_tree_sitter_parser,
+    _sanitize_cpp,
     extract_cpp_lexical,
     extract_cpp_with_tree_sitter,
+    sanitize_cpp,
 )
 from plumb.rules.cpp_boundaries import (
     RULE_FACTORIES,
@@ -133,100 +136,114 @@ class MyNode : public rclcpp::Node, virtual private ns::Helper<int, double> {
 };
 """
     # Force ImportError path so we verify clean fallback regardless of host environment.
-    monkeypatch.setitem(sys.modules, "tree_sitter", None)
-    monkeypatch.setitem(sys.modules, "tree_sitter_cpp", None)
-    assert extract_cpp_with_tree_sitter(source) is None
+    _load_tree_sitter_parser.cache_clear()
+    try:
+        monkeypatch.setitem(sys.modules, "tree_sitter", None)
+        monkeypatch.setitem(sys.modules, "tree_sitter_cpp", None)
+        assert extract_cpp_with_tree_sitter(source) is None
 
-    repo = make_repo(tmp_path, {"src/node.cpp": source})
-    from plumb.core.engine import FactStore
-    from plumb.core.scanner import scan_repo
+        repo = make_repo(tmp_path, {"src/node.cpp": source})
+        from plumb.core.engine import FactStore
+        from plumb.core.scanner import scan_repo
 
-    inv = scan_repo(repo)
-    store = FactStore(inv, {CPP_MODULE_EXTRACTOR.id: CPP_MODULE_EXTRACTOR}, {})
-    fact = store.fact("cpp.module", "src/node.cpp")
-    assert isinstance(fact, CppModuleFact)
-    assert fact.parser_backend == "lexical"
-    assert fact.includes == (
-        CppInclude(line=1, header="rclcpp/rclcpp.hpp", is_system=True),
-        CppInclude(line=2, header="pkg/local.hpp", is_system=False),
-    )
-    assert fact.classes == (
-        CppClass(
-            line=6,
-            name="MyNode",
-            bases=("rclcpp::Node", "ns::Helper<int, double>"),
-        ),
-    )
+        inv = scan_repo(repo)
+        store = FactStore(inv, {CPP_MODULE_EXTRACTOR.id: CPP_MODULE_EXTRACTOR}, {})
+        fact = store.fact("cpp.module", "src/node.cpp")
+        assert isinstance(fact, CppModuleFact)
+        assert fact.parser_backend == "lexical"
+        assert fact.includes == (
+            CppInclude(line=1, header="rclcpp/rclcpp.hpp", is_system=True),
+            CppInclude(line=2, header="pkg/local.hpp", is_system=False),
+        )
+        assert fact.classes == (
+            CppClass(
+                line=6,
+                name="MyNode",
+                bases=("rclcpp::Node", "ns::Helper<int, double>"),
+            ),
+        )
 
-    # Now exercise the tree-sitter AST extraction path with a minimal mock node tree.
-    class FakeNode:
-        def __init__(
-            self,
-            node_type: str,
-            text: bytes,
-            start_row: int,
-            children: list[FakeNode] | None = None,
-            fields: dict[str, FakeNode] | None = None,
-        ) -> None:
-            self.type = node_type
-            self.text = text
-            self.start_point = (start_row, 0)
-            self.children = children or []
-            self._fields = fields or {}
+        # Now exercise the tree-sitter AST extraction path with a minimal mock node tree.
+        class FakeNode:
+            def __init__(
+                self,
+                node_type: str,
+                text: bytes,
+                start_row: int,
+                children: list[FakeNode] | None = None,
+                fields: dict[str, FakeNode] | None = None,
+            ) -> None:
+                self.type = node_type
+                self.text = text
+                self.start_point = (start_row, 0)
+                self.children = children or []
+                self._fields = fields or {}
 
-        def child_by_field_name(self, name: str) -> FakeNode | None:
-            return self._fields.get(name)
+            def child_by_field_name(self, name: str) -> FakeNode | None:
+                return self._fields.get(name)
 
-    inc1_path = FakeNode("system_lib_string", b"<rclcpp/rclcpp.hpp>", 0)
-    inc1 = FakeNode(
-        "preproc_include", b"#include <rclcpp/rclcpp.hpp>", 0, fields={"path": inc1_path}
-    )
+        inc1_path = FakeNode("system_lib_string", b"<rclcpp/rclcpp.hpp>", 0)
+        inc1 = FakeNode(
+            "preproc_include", b"#include <rclcpp/rclcpp.hpp>", 0, fields={"path": inc1_path}
+        )
 
-    inc2_path = FakeNode("string_literal", b'"pkg/local.hpp"', 1)
-    inc2 = FakeNode("preproc_include", b'#include "pkg/local.hpp"', 1, fields={"path": inc2_path})
+        inc2_path = FakeNode("string_literal", b'"pkg/local.hpp"', 1)
+        inc2 = FakeNode(
+            "preproc_include", b'#include "pkg/local.hpp"', 1, fields={"path": inc2_path}
+        )
 
-    fwd_name = FakeNode("type_identifier", b"ForwardOnly", 3)
-    fwd = FakeNode("class_specifier", b"class ForwardOnly", 3, fields={"name": fwd_name})
+        fwd_name = FakeNode("type_identifier", b"ForwardOnly", 3)
+        fwd = FakeNode("class_specifier", b"class ForwardOnly", 3, fields={"name": fwd_name})
 
-    cls_name = FakeNode("type_identifier", b"MyNode", 5)
-    cls_bases = FakeNode(
-        "base_class_clause",
-        b": public rclcpp::Node, virtual private ns::Helper<int, double>",
-        5,
-    )
-    cls_body = FakeNode("field_declaration_list", b"{}", 5)
-    cls = FakeNode(
-        "class_specifier",
-        b"class MyNode : ... {}",
-        5,
-        children=[cls_name, cls_bases, cls_body],
-        fields={"name": cls_name, "body": cls_body},
-    )
+        cls_name = FakeNode("type_identifier", b"MyNode", 5)
+        cls_bases = FakeNode(
+            "base_class_clause",
+            b": public rclcpp::Node, virtual private ns::Helper<int, double>",
+            5,
+        )
+        cls_body = FakeNode("field_declaration_list", b"{}", 5)
+        cls = FakeNode(
+            "class_specifier",
+            b"class MyNode : ... {}",
+            5,
+            children=[cls_name, cls_bases, cls_body],
+            fields={"name": cls_name, "body": cls_body},
+        )
 
-    root = FakeNode("translation_unit", source.encode("utf-8"), 0, children=[inc1, inc2, fwd, cls])
+        root = FakeNode(
+            "translation_unit", source.encode("utf-8"), 0, children=[inc1, inc2, fwd, cls]
+        )
 
-    class FakeParser:
-        def __init__(self, _lang: Any) -> None:
-            pass
+        parser_inits = 0
 
-        def parse(self, _data: bytes) -> Any:
-            return SimpleNamespace(root_node=root)
+        class FakeParser:
+            def __init__(self, _lang: Any) -> None:
+                nonlocal parser_inits
+                parser_inits += 1
 
-    fake_ts = SimpleNamespace(Language=lambda cap: cap, Parser=FakeParser)
-    fake_ts_cpp = SimpleNamespace(language=lambda: object())
-    monkeypatch.setitem(sys.modules, "tree_sitter", fake_ts)
-    monkeypatch.setitem(sys.modules, "tree_sitter_cpp", fake_ts_cpp)
+            def parse(self, _data: bytes) -> Any:
+                return SimpleNamespace(root_node=root)
 
-    ts_res = extract_cpp_with_tree_sitter(source)
-    assert ts_res is not None
-    ts_includes, ts_classes = ts_res
-    assert ts_includes == fact.includes
-    assert ts_classes == fact.classes
+        fake_ts = SimpleNamespace(Language=lambda cap: cap, Parser=FakeParser)
+        fake_ts_cpp = SimpleNamespace(language=lambda: object())
+        monkeypatch.setitem(sys.modules, "tree_sitter", fake_ts)
+        monkeypatch.setitem(sys.modules, "tree_sitter_cpp", fake_ts_cpp)
+        _load_tree_sitter_parser.cache_clear()
 
-    store_ts = FactStore(inv, {CPP_MODULE_EXTRACTOR.id: CPP_MODULE_EXTRACTOR}, {})
-    ts_fact = store_ts.fact("cpp.module", "src/node.cpp")
-    assert isinstance(ts_fact, CppModuleFact)
-    assert ts_fact.parser_backend == "tree-sitter"
+        ts_res = extract_cpp_with_tree_sitter(source)
+        assert ts_res is not None
+        ts_includes, ts_classes = ts_res
+        assert ts_includes == fact.includes
+        assert ts_classes == fact.classes
+
+        store_ts = FactStore(inv, {CPP_MODULE_EXTRACTOR.id: CPP_MODULE_EXTRACTOR}, {})
+        ts_fact = store_ts.fact("cpp.module", "src/node.cpp")
+        assert isinstance(ts_fact, CppModuleFact)
+        assert ts_fact.parser_backend == "tree-sitter"
+        # Parser instance must be cached across repeated extractions.
+        assert parser_inits == 1
+    finally:
+        _load_tree_sitter_parser.cache_clear()
 
 
 def test_cpp_forbid_includes_prefixes_and_patterns(tmp_path: Path) -> None:
@@ -332,4 +349,62 @@ def test_exports_and_extractor_metadata() -> None:
     assert CPP_MODULE_EXTRACTOR.id == "cpp.module"
     assert CPP_MODULE_EXTRACTOR.version == "1"
     assert CPP_MODULE_EXTRACTOR.suffixes == CPP_SUFFIXES
+    assert {".ipp", ".inl", ".tpp"}.issubset(set(CPP_SUFFIXES))
+    assert _sanitize_cpp is sanitize_cpp
     assert set(RULE_FACTORIES) == {"cpp.forbid_includes", "cpp.forbid_base_classes"}
+
+
+def test_lexical_line_continuations_digraphs_and_template_suffixes(tmp_path: Path) -> None:
+    source = """\
+#inc\\
+lude "pkg/spliced_kw.hpp"
+#include \\
+  <rclcpp/spliced_hdr.hpp>
+%:include <digraph/sys.hpp>
+%:  include "digraph/local.hpp"
+class \\
+SplicedClass : public \\
+SplicedBase {
+};
+"""
+    sanitized = sanitize_cpp(source)
+    assert len(sanitized.splitlines()) == len(source.splitlines())
+
+    includes, classes = extract_cpp_lexical(source)
+    assert includes == (
+        CppInclude(line=1, header="pkg/spliced_kw.hpp", is_system=False),
+        CppInclude(line=3, header="rclcpp/spliced_hdr.hpp", is_system=True),
+        CppInclude(line=5, header="digraph/sys.hpp", is_system=True),
+        CppInclude(line=6, header="digraph/local.hpp", is_system=False),
+    )
+    assert classes == (CppClass(line=7, name="SplicedClass", bases=("SplicedBase",)),)
+
+    repo = make_repo(
+        tmp_path,
+        {
+            "include/a.ipp": '#include "forbidden/a.hpp"\n',
+            "include/b.inl": "%:include <forbidden/b.hpp>\n",
+            "include/c.tpp": "#include \\\n  <forbidden/c.hpp>\n",
+        },
+    )
+    rule = make_cpp_forbid_includes_rule(
+        "cpp.no_forbidden",
+        "CPP003",
+        forbidden_prefixes=("forbidden/",),
+    )
+    res = run_rules(repo, [rule], extractors=[CPP_MODULE_EXTRACTOR])
+    assert_diagnostics(
+        res,
+        [
+            ("CPP003", "include/a.ipp:1", "forbidden/a.hpp"),
+            ("CPP003", "include/b.inl:1", "forbidden/b.hpp"),
+            ("CPP003", "include/c.tpp:1", "forbidden/c.hpp"),
+        ],
+    )
+
+
+def test_cpp_rules_invalid_regex_raises_config_error() -> None:
+    with pytest.raises(PlumbConfigError, match="forbidden_patterns"):
+        make_cpp_forbid_includes_rule("r.bad_inc", "CPP999", forbidden_patterns=("[unclosed",))
+    with pytest.raises(PlumbConfigError, match="forbidden_bases"):
+        make_cpp_forbid_base_classes_rule("r.bad_base", "CPP998", forbidden_bases=("re:[unclosed",))

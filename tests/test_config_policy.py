@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from plumb.core.engine import FactStore, run_rules
+from plumb.core.engine import FactStore, PlumbConfigError, run_rules
 from plumb.core.scanner import scan_repo
 from plumb.extractors import structured
 from plumb.extractors.structured import (
@@ -475,6 +475,15 @@ def test_entry_points_clean_repo_passes(tmp_path: Path) -> None:
     result = run_rules(root, [rule], extractors=[TOML_EXTRACTOR])
     assert result.ok
     assert result.diagnostics == ()
+
+
+def test_config_policy_invalid_regex_raises_config_error() -> None:
+    with pytest.raises(PlumbConfigError, match="forbid_workspace_member_patterns"):
+        make_dep_policy_rule("r.bad", "DEP999", forbid_workspace_member_patterns=("[unclosed",))
+    with pytest.raises(PlumbConfigError, match="name_pattern"):
+        make_entry_points_rule("r.bad_name", "EP999", group="g", name_pattern="[unclosed")
+    with pytest.raises(PlumbConfigError, match="target_pattern"):
+        make_entry_points_rule("r.bad_target", "EP998", group="g", target_pattern="[unclosed")
 
 
 def test_config_policy_rule_factories_export() -> None:

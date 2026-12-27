@@ -8,9 +8,16 @@ import re
 from plumb.core.engine import FactStore
 from plumb.extractors.justfile import JustfileFact
 from plumb.extractors.markdown import MarkdownFact, iter_markdown_lines
-from plumb.core.types import Diagnostic, Rule
+from plumb.core.types import Diagnostic, PlumbConfigError, Rule
 
 _SKIP_LINK_PREFIXES = ("#", "http://", "https://", "mailto:", "file://")
+
+
+def _compile_regex(pattern: str, *, param_name: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise PlumbConfigError(f"invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
 
 
 def make_docs_broken_links_rule(
@@ -46,6 +53,15 @@ def make_docs_broken_links_rule(
                     continue
                 resolved = (entry.abs_path.parent / target_path).resolve()
                 if not resolved.exists():
+                    if store.inventory.sparse_roots:
+                        try:
+                            rel_target = resolved.relative_to(store.inventory.root).as_posix()
+                        except ValueError:
+                            rel_target = None
+                        if rel_target is not None and not store.inventory.is_checked_out(
+                            rel_target
+                        ):
+                            continue
                     diags.append(
                         Diagnostic(
                             code=code,
@@ -149,7 +165,7 @@ def make_docs_forbidden_patterns_rule(
     skip_fences: bool = False,
 ) -> Rule:
     """Create a rule that flags Markdown lines matching a forbidden regex pattern."""
-    compiled = re.compile(pattern)
+    compiled = _compile_regex(pattern, param_name="pattern")
     inc = tuple(include_globs)
     exc = tuple(exclude_globs)
     allowed = frozenset(allow_captures)

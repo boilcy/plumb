@@ -8,7 +8,7 @@ import re
 
 from plumb.core.types import Extractor, FileEntry, Inventory
 
-_FENCE_RE = re.compile(r"^(`{3,})")
+_FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)*?\1")
 _LINK_RE = re.compile(r'(!?)\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 _JUST_INLINE_RE = re.compile(r"`just\s+([a-zA-Z0-9_-]+)(?:\s|`|$)")
@@ -45,21 +45,28 @@ class MarkdownFact:
 
 def iter_markdown_lines(lines: Sequence[str]) -> Iterator[tuple[int, str, bool, bool]]:
     """Yield ``(line_no, line, in_fence, is_fence_delimiter)`` with 1-based line numbers."""
-    fence_len: int | None = None
+    fence_char: str | None = None
+    fence_len = 0
     for line_no, line in enumerate(lines, 1):
         stripped = line.lstrip()
         m = _FENCE_RE.match(stripped)
         if m is not None:
-            ticks = len(m.group(1))
-            if fence_len is None:
-                fence_len = ticks
+            marker = m.group(1)
+            ch = marker[0]
+            length = len(marker)
+            rest = stripped[m.end() :]
+            if fence_char is None:
+                if ch != "`" or "`" not in rest:
+                    fence_char = ch
+                    fence_len = length
+                    yield line_no, line, True, True
+                    continue
+            elif ch == fence_char and length >= fence_len and not rest.strip():
+                fence_char = None
+                fence_len = 0
                 yield line_no, line, True, True
                 continue
-            if ticks >= fence_len and not stripped[m.end() :].strip():
-                fence_len = None
-                yield line_no, line, True, True
-                continue
-        yield line_no, line, fence_len is not None, False
+        yield line_no, line, fence_char is not None, False
 
 
 def extract_markdown(entry: FileEntry, _inventory: Inventory) -> MarkdownFact:

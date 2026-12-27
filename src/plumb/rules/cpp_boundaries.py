@@ -6,8 +6,15 @@ from collections.abc import Callable, Sequence
 import re
 
 from plumb.core.engine import FactStore
-from plumb.core.types import Diagnostic, Rule
+from plumb.core.types import Diagnostic, PlumbConfigError, Rule
 from plumb.extractors.cpp import CppModuleFact
+
+
+def _compile_regex(pattern: str, *, param_name: str) -> re.Pattern[str]:
+    try:
+        return re.compile(pattern)
+    except re.error as exc:
+        raise PlumbConfigError(f"invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
 
 
 def _matches_include_prefix(header: str, prefix: str) -> bool:
@@ -55,7 +62,9 @@ def make_cpp_forbid_includes_rule(
     inc = tuple(include_globs)
     exc = tuple(exclude_globs)
     prefixes = tuple(forbidden_prefixes)
-    compiled_patterns = tuple(re.compile(pat) for pat in forbidden_patterns)
+    compiled_patterns = tuple(
+        _compile_regex(pat, param_name="forbidden_patterns") for pat in forbidden_patterns
+    )
 
     def run(store: FactStore) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
@@ -127,7 +136,7 @@ def make_cpp_forbid_base_classes_rule(
     regex_matchers: list[re.Pattern[str]] = []
     for spec in forbidden_bases:
         if spec.startswith("re:"):
-            regex_matchers.append(re.compile(spec[3:]))
+            regex_matchers.append(_compile_regex(spec[3:], param_name="forbidden_bases"))
         else:
             raw = spec.strip()
             no_root = _strip_leading_root_scope(raw)

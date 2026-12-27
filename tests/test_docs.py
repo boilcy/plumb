@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from plumb.core.engine import FactStore, run_rules
+import pytest
+
+from plumb.core.engine import FactStore, PlumbConfigError, PlumbEngine, run_rules
 from plumb.extractors.justfile import JUSTFILE_EXTRACTOR, JustfileFact
 from plumb.extractors.markdown import (
     MARKDOWN_EXTRACTOR,
     MarkdownFact,
     MarkdownJustCommand,
     MarkdownLink,
+    iter_markdown_lines,
 )
 from plumb.extractors.structured import JSON_EXTRACTOR, TOML_EXTRACTOR, JsonFact, TomlFact
 from plumb.rules.docs import (
@@ -86,6 +89,7 @@ def test_justfile_extractor_parses_recipes_and_ignores_non_recipes(tmp_path: Pat
         'set shell := ["bash", "-cu"]\n'
         'export FOO := "bar"\n'
         "alias b := build\n"
+        "alias check-all := quality-check\n"
         "# commented-recipe:\n"
         "[private]\n"
         "[group('ci')]\n"
@@ -93,6 +97,8 @@ def test_justfile_extractor_parses_recipes_and_ignores_non_recipes(tmp_path: Pat
         "    echo not-a-recipe:\n"
         "\techo also-indented:\n"
         "\n"
+        "@quiet-run:\n"
+        "    echo shh\n"
         "quality-check *args: build\n"
         "    ruff check .\n"
         'deploy env="prod":\n'
@@ -105,7 +111,9 @@ def test_justfile_extractor_parses_recipes_and_ignores_non_recipes(tmp_path: Pat
     fact: JustfileFact = store.fact("justfile.recipes", "justfile")
 
     assert fact.rel_path == "justfile"
-    assert fact.recipes == frozenset({"build", "quality-check", "deploy", "test_unit"})
+    assert fact.recipes == frozenset(
+        {"b", "check-all", "build", "quiet-run", "quality-check", "deploy", "test_unit"}
+    )
 
 
 def test_structured_toml_and_json_extractors_valid_and_error_cases(tmp_path: Path) -> None:
@@ -343,6 +351,79 @@ def test_markdown_ignores_links_inside_inline_code_spans(tmp_path: Path) -> None
     rule = make_docs_broken_links_rule("docs.links")
     result = run_rules(root, [rule], extractors=[MARKDOWN_EXTRACTOR])
     assert_diagnostics(result, [("DOC001", "README.md:2", "still_missing.md")])
+
+
+def test_markdown_tilde_fences_and_mixed_nesting(tmp_path: Path) -> None:
+    lines = [
+        "Prose [real](ok.md)",
+        "~~~bash",
+        "[ignored-in-tilde](missing.md)",
+        "just inside-tilde",
+        "```",
+        "[still-in-tilde](also-missing.md)",
+        "~~~",
+        "After tilde [real2](ok2.md)",
+        "~~~~markdown",
+        "~~~",
+        "[still-in-four-tildes](nope.md)",
+        "~~~~",
+    ]
+    parsed = list(iter_markdown_lines(lines))
+    assert parsed[0][2:] == (False, False)
+    assert parsed[1][2:] == (True, True)
+    assert parsed[4][2:] == (True, False)  # ``` does not close ~~~
+    assert parsed[6][2:] == (True, True)
+    assert parsed[7][2:] == (False, False)
+    assert parsed[9][2:] == (True, False)  # ~~~ does not close ~~~~
+    assert parsed[11][2:] == (True, True)
+
+    root = make_repo(tmp_path, {"README.md": "\n".join(lines) + "\n"})
+    store = _store_for(root)
+    fact: MarkdownFact = store.fact("markdown.doc", "README.md")
+    assert [link.raw_target for link in fact.links] == ["ok.md", "ok2.md"]
+    assert fact.just_commands == (
+        MarkdownJustCommand(line=4, recipe="inside-tilde", in_fence=True),
+    )
+
+
+def test_docs_broken_links_respects_sparse_checkout(tmp_path: Path) -> None:
+    root = make_repo(
+        tmp_path,
+        {
+            "README.md": (
+                "Checked-out ok: [ok](tasks/t1/doc.md)\n"
+                "Checked-out missing: [bad](tasks/t1/missing.md)\n"
+                "Unchecked-out sparse target: [sparse](tasks/t2/doc.md)\n"
+            ),
+            "tasks/t1/doc.md": "# t1\n",
+        },
+    )
+    rule = make_docs_broken_links_rule("docs.links")
+    engine = PlumbEngine()
+    engine.register_extractor(MARKDOWN_EXTRACTOR)
+    engine.register_rule(rule)
+
+    sparse_inv = scan_repo(root, sparse_roots=("tasks/t1",))
+    res = engine.run(root, inventory=sparse_inv)
+    assert_diagnostics(res, [("DOC001", "README.md:2", "tasks/t1/missing.md")])
+
+
+def test_docs_unknown_just_recipes_accepts_quiet_and_alias_recipes(tmp_path: Path) -> None:
+    root = make_repo(
+        tmp_path,
+        {
+            "justfile": ("alias t := test\n@quiet:\n    echo ok\ntest:\n    pytest\n"),
+            "README.md": "Run `just t`, `just quiet`, `just test`, or `just missing`.\n",
+        },
+    )
+    rule = make_docs_unknown_just_recipes_rule("docs.just")
+    res = run_rules(root, [rule], extractors=[MARKDOWN_EXTRACTOR, JUSTFILE_EXTRACTOR])
+    assert_diagnostics(res, [("DOC002", "README.md:1", "just missing")])
+
+
+def test_docs_forbidden_patterns_invalid_regex_raises_config_error() -> None:
+    with pytest.raises(PlumbConfigError, match="pattern"):
+        make_docs_forbidden_patterns_rule("docs.bad_re", pattern="[unclosed")
 
 
 def test_rule_factories_export_expected_keys() -> None:

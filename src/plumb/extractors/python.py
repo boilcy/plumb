@@ -54,6 +54,7 @@ class PythonModuleFact:
     comments: tuple[PythonComment, ...]
     string_constants: tuple[tuple[int, str], ...]
     has_dunder_all: bool
+    typing_any_refs: tuple[tuple[int, int, str], ...] = ()
 
 
 def _is_type_checking_expr(expr: ast.expr) -> bool:
@@ -136,13 +137,23 @@ def _extract_python_module(entry: FileEntry, _inventory: Inventory) -> PythonMod
     imports: list[PythonImport] = []
     classes: list[PythonClass] = []
     string_constants: list[tuple[int, str]] = []
+    typing_aliases: set[str] = set()
+    any_attr_candidates: list[tuple[int, int, str]] = []
     has_dunder_all = False
 
-    def visit(node: ast.AST, *, eager: bool, in_type_checking: bool) -> None:
+    def visit(
+        node: ast.AST,
+        *,
+        eager: bool,
+        in_type_checking: bool,
+        in_class: bool = False,
+    ) -> None:
         nonlocal has_dunder_all
 
         if isinstance(node, ast.Import):
             for alias in node.names:
+                if alias.name in ("typing", "typing_extensions"):
+                    typing_aliases.add(alias.asname or alias.name)
                 imports.append(
                     PythonImport(
                         line=node.lineno,
@@ -170,12 +181,16 @@ def _extract_python_module(entry: FileEntry, _inventory: Inventory) -> PythonMod
             )
             return
 
+        if isinstance(node, ast.Attribute):
+            if node.attr == "Any" and isinstance(node.value, ast.Name):
+                any_attr_candidates.append((node.lineno, node.col_offset + 1, node.value.id))
+
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             string_constants.append((node.lineno, node.value))
             return
 
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            if eager and not in_type_checking and _assigns_dunder_all(node):
+            if eager and not in_type_checking and not in_class and _assigns_dunder_all(node):
                 has_dunder_all = True
 
         if isinstance(node, ast.ClassDef):
@@ -187,36 +202,46 @@ def _extract_python_module(entry: FileEntry, _inventory: Inventory) -> PythonMod
                 )
             )
             for child in ast.iter_child_nodes(node):
-                visit(child, eager=False, in_type_checking=in_type_checking)
+                visit(
+                    child,
+                    eager=eager,
+                    in_type_checking=in_type_checking,
+                    in_class=True,
+                )
             return
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             for child in ast.iter_child_nodes(node):
-                visit(child, eager=False, in_type_checking=in_type_checking)
+                visit(child, eager=False, in_type_checking=in_type_checking, in_class=in_class)
             return
 
         if isinstance(node, ast.If):
-            visit(node.test, eager=eager, in_type_checking=in_type_checking)
+            visit(node.test, eager=eager, in_type_checking=in_type_checking, in_class=in_class)
             if _is_type_checking_expr(node.test):
                 for stmt in node.body:
-                    visit(stmt, eager=False, in_type_checking=True)
+                    visit(stmt, eager=False, in_type_checking=True, in_class=in_class)
                 for stmt in node.orelse:
-                    visit(stmt, eager=eager, in_type_checking=in_type_checking)
+                    visit(stmt, eager=eager, in_type_checking=in_type_checking, in_class=in_class)
                 return
             if _is_negated_type_checking_expr(node.test):
                 for stmt in node.body:
-                    visit(stmt, eager=eager, in_type_checking=in_type_checking)
+                    visit(stmt, eager=eager, in_type_checking=in_type_checking, in_class=in_class)
                 for stmt in node.orelse:
-                    visit(stmt, eager=False, in_type_checking=True)
+                    visit(stmt, eager=False, in_type_checking=True, in_class=in_class)
                 return
 
         for child in ast.iter_child_nodes(node):
-            visit(child, eager=eager, in_type_checking=in_type_checking)
+            visit(child, eager=eager, in_type_checking=in_type_checking, in_class=in_class)
 
-    visit(tree, eager=True, in_type_checking=False)
+    visit(tree, eager=True, in_type_checking=False, in_class=False)
 
     imports.sort(key=lambda imp: (imp.line, imp.col))
     classes.sort(key=lambda cls: (cls.line, cls.name))
+    typing_any_refs = sorted(
+        (line, col, f"{alias}.Any")
+        for line, col, alias in any_attr_candidates
+        if alias in typing_aliases
+    )
 
     return PythonModuleFact(
         rel_path=entry.rel_path,
@@ -226,6 +251,7 @@ def _extract_python_module(entry: FileEntry, _inventory: Inventory) -> PythonMod
         comments=comments,
         string_constants=tuple(string_constants),
         has_dunder_all=has_dunder_all,
+        typing_any_refs=tuple(typing_any_refs),
     )
 
 
