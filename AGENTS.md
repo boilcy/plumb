@@ -8,7 +8,7 @@ Standalone pure-Python architecture conformance engine.
 
 ## Judgment calls & non-goals
 
-- Keep core zero-dep Python 3.12 stdlib (`py3-none-any`); never couple to domain frameworks (ROS 2, ML libs, etc.) or specific repository layouts (put repo-specific checks in consumer plugins).
+- Keep core zero-dep Python 3.11+ stdlib (`py3-none-any`); never couple to domain frameworks (ROS 2, ML libs, etc.) or specific repository layouts (put repo-specific checks in consumer plugins).
 - Non-goals: no interprocedural dataflow solver and no custom query DSL; use TOML config for standard rules and Python functions for custom rules.
 
 ## Enforced rules

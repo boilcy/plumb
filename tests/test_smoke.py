@@ -9,7 +9,7 @@ from plumb.app.cli import main
 
 
 def test_version_is_defined() -> None:
-    assert plumb.__version__ == "0.2.0"
+    assert plumb.__version__ == "0.2.1"
 
 
 def test_cli_version_flag(capsys: pytest.CaptureFixture[str]) -> None:

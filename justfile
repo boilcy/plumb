@@ -32,7 +32,7 @@ lint:
 # Run plumb self-checks against plumb.toml
 [group('quality')]
 arch-check:
-    {{uv}} plumb check
+    {{uv}} plumb check --audit-rules --fail-on warning
 
 # Run formatting, lint, self-checks, and tests
 [group('quality')]

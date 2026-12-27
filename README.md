@@ -10,7 +10,7 @@ It extracts immutable facts from source and config files once per run, derives c
 
 ## Design principles
 
-- Pure Python 3.12 stdlib core with zero runtime dependencies.
+- Pure Python 3.11+ stdlib core with zero runtime dependencies.
 - Pass-dependency DAG scheduling so each file is parsed at most once per run.
 - Declarative TOML rules for common checks, with plain Python functions as first-class plugins for domain-specific rules.
 - Built-in rule test helpers for fast `tmp_path` pytest regression coverage.

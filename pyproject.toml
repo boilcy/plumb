@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plumb-arch"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lightweight pure-Python architecture conformance engine for multi-artifact repositories"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
@@ -28,11 +28,6 @@ dev = [
     "ruff==0.14.14",
 ]
 
-[[tool.uv.index]]
-name = "tuna"
-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
-default = true
-
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["plumb*"]
@@ -41,7 +36,7 @@ include = ["plumb*"]
 plumb = ["py.typed"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py311"
 line-length = 100
 
 [tool.pytest.ini_options]
