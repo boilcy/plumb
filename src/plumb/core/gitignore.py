@@ -13,6 +13,9 @@ from plumb.core.glob import (
     normalize_rel_path,
 )
 
+DEFAULT_IGNORE_SOURCE = "<default>"
+CONFIG_IGNORE_SOURCE = "[plumb].exclude"
+
 
 @dataclass(frozen=True, slots=True)
 class IgnoreRule:
@@ -123,6 +126,27 @@ def parse_ignore_lines(
     return rules
 
 
+def can_override(winning: IgnoreRule, candidate: IgnoreRule) -> bool:
+    """Return True if candidate has precedence to override winning.
+
+    Default excluded directories (`.git/`, `.venv/`, `node_modules/`, etc.) can ONLY
+    be overridden by explicit `[plumb].exclude` rules, never by `.gitignore` or
+    `.git/info/exclude`, and unanchored negations never re-enter `.git/`.
+    """
+    if candidate is winning or candidate.order < winning.order:
+        return False
+    if winning.source == DEFAULT_IGNORE_SOURCE:
+        if candidate.source != CONFIG_IGNORE_SOURCE:
+            return False
+        if (
+            candidate.negated
+            and winning.pat_parts == (".git",)
+            and not (candidate.anchored and candidate.pat_parts[0] == ".git")
+        ):
+            return False
+    return True
+
+
 def matches_rule(rule: IgnoreRule, rel_path: str, *, is_dir: bool) -> bool:
     """Return True if rel_path matches rule within rule.base_dir."""
     if rule.dir_only and not is_dir:
@@ -186,9 +210,8 @@ def evaluate_rules(
         trace.append(f"inherited ignore {inherited.raw!r} from {inherited.source}")
 
     for rule in rules:
-        if winning is not None:
-            if rule is winning or rule.order < winning.order:
-                continue
+        if winning is not None and not can_override(winning, rule):
+            continue
         if matches_rule(rule, rel_path, is_dir=is_dir):
             winning = rule
             ignored = not rule.negated
@@ -203,8 +226,8 @@ def has_possible_reinclusion(
     rel_dir: str,
     winning: IgnoreRule,
 ) -> bool:
-    """Return True if any later negated rule could match a descendant of rel_dir."""
+    """Return True if any later negated rule could override winning under rel_dir."""
     return any(
-        rule.negated and rule.order > winning.order and could_match_descendant(rule, rel_dir)
+        rule.negated and can_override(winning, rule) and could_match_descendant(rule, rel_dir)
         for rule in rules
     )

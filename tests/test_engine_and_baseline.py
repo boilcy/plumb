@@ -299,3 +299,38 @@ def test_strict_suppressions_emits_plumb900_and_centralized_stamping(tmp_path: P
     assert by_code["W1"].rationale == "why"
     assert by_code["W1"].fix_hint == "how"
     assert UNUSED_SUPPRESSION_CODE in by_code
+
+
+def test_governance_codes_never_baselined_and_stale_exclude_with_all_excluded(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(tmp_path, {"src/a.py": "x = 1\n"})
+    # Rule where 1st exclude_glob excludes ALL files (allow_empty=True), 2nd exclude_glob is stale!
+    scope = FileScope(under="src", exclude_globs=("src/**", "src/never_hits.py"))
+    rule = Rule(
+        "r.all_exc",
+        "E1",
+        "",
+        (),
+        lambda s: [Diagnostic("E1", e.rel_path, "hit") for e in s.iter_files(scope)],
+        file_scope=scope,
+        allow_empty=True,
+    )
+    stale_sup = Suppression("E1", "missing.py", "stale")
+    # First run produces PLUMB900 (unused suppression) and PLUMB902 (stale exclude_glob).
+    res1 = run_rules(repo, [rule], options=RunOptions(suppressions=(stale_sup,)))
+    codes1 = {d.code for d in res1.diagnostics}
+    assert UNUSED_SUPPRESSION_CODE in codes1
+    assert STALE_CONFIG_CODE in codes1
+
+    # Even if a baseline explicitly contains those PLUMB900/PLUMB902 entries, they MUST NOT be frozen!
+    bogus_base = baseline_from_diagnostics(res1.diagnostics)
+    res2 = run_rules(
+        repo,
+        [rule],
+        options=RunOptions(suppressions=(stale_sup,), baseline=bogus_base),
+    )
+    assert res2.frozen == ()
+    codes2 = {d.code for d in res2.diagnostics}
+    assert UNUSED_SUPPRESSION_CODE in codes2
+    assert STALE_CONFIG_CODE in codes2

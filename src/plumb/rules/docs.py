@@ -18,6 +18,7 @@ _SKIP_PFX = ("#", "http://", "https://", "mailto:", "file://", "data:")
 _LINE_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
 _JUST_RE = re.compile(r"(?:^|[\s\"'(|;&])just\s+([a-zA-Z0-9][a-zA-Z0-9_-]*)")
 _HTML_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9]*(?:\s[^>]*)?/?>")
+_SHELL_FENCE_LANGS = frozenset({"", "sh", "bash", "zsh", "shell", "console", "text", "just"})
 _MERMAID_HEADERS = frozenset(
     {
         "flowchart",
@@ -77,6 +78,7 @@ def make_docs_broken_links_rule(
     pfxs = tuple(p.strip("/") for p in require_str_list(code_span_prefixes, "code_span_prefixes"))
 
     def check(store: FactReader) -> list[Diagnostic]:
+        root = store.inventory.root
         diags: list[Diagnostic] = []
         counts: dict[Path, int] = {}
 
@@ -94,10 +96,28 @@ def make_docs_broken_links_rule(
                 raw = lk.raw_target.strip()
                 if not raw or raw.lower().startswith(_SKIP_PFX):
                     continue
-                target, _, anchor = raw.partition("#")
+                before_anchor, _, anchor = raw.partition("#")
+                target, _, _ = before_anchor.partition("?")
                 if not target:
                     continue
-                res = (entry.abs_path.parent / target).resolve()
+                base = (
+                    root / target.lstrip("/")
+                    if target.startswith("/")
+                    else entry.abs_path.parent / target
+                )
+                try:
+                    res = base.resolve()
+                except (OSError, RuntimeError):
+                    err(rp, lk.line, f"broken local link {raw!r}", f"link:{raw}")
+                    continue
+                if not res.is_relative_to(root):
+                    err(
+                        rp,
+                        lk.line,
+                        f"broken local link {raw!r} (escapes repository root)",
+                        f"link:{raw}",
+                    )
+                    continue
                 if not res.exists():
                     if not _sparse_unmapped(store, res):
                         err(rp, lk.line, f"broken local link {raw!r}", f"link:{raw}")
@@ -116,7 +136,7 @@ def make_docs_broken_links_rule(
                     bad = not txt or any(c.isspace() or c in "*?[]{}<>" for c in txt)
                     if bad or txt.startswith(("/", "~", "$", "-", "http://", "https://")):
                         continue
-                    cand = txt.split("#", 1)[0].split(":", 1)[0].strip()
+                    cand = txt.split("#", 1)[0].split("?", 1)[0].split(":", 1)[0].strip()
                     if pfxs:
                         if not any(is_under_path(cand, p) for p in pfxs):
                             continue
@@ -124,7 +144,24 @@ def make_docs_broken_links_rule(
                         continue
                     if not (norm := normalize_rel_path(cand)):
                         continue
-                    full = (store.inventory.root / norm).resolve()
+                    try:
+                        full = (root / norm).resolve()
+                    except (OSError, RuntimeError):
+                        err(
+                            rp,
+                            sp.line,
+                            f"broken code-span path {sp.text!r}",
+                            f"code_span:{sp.text}",
+                        )
+                        continue
+                    if not full.is_relative_to(root):
+                        err(
+                            rp,
+                            sp.line,
+                            f"broken code-span path {sp.text!r} (escapes repository root)",
+                            f"code_span:{sp.text}",
+                        )
+                        continue
                     if not full.exists() and not _sparse_unmapped(store, full):
                         err(
                             rp,
@@ -152,6 +189,9 @@ def make_docs_unknown_just_recipes_rule(
     chk_bodies = require_bool(check_recipe_bodies, "check_recipe_bodies")
 
     def check(store: FactReader) -> list[Diagnostic]:
+        md_facts = store.facts(MARKDOWN, scope)
+        if not md_facts and not chk_bodies:
+            return []
         if store.inventory.get(jf_path) is None:
             return []
         jf = store.fact(JUSTFILE, jf_path)
@@ -163,15 +203,21 @@ def make_docs_unknown_just_recipes_rule(
                     msg = f"unknown just recipe 'just {rec}' ({note})"
                     diags.append(Diagnostic(code, path, msg, ln_no, subject=f"just:{rec}"))
 
-        for entry, fact in store.facts(MARKDOWN, scope):
+        for entry, fact in md_facts:
             for fence in fact.fences:
+                if fence.language.lower() not in _SHELL_FENCE_LANGS:
+                    continue
                 for off, ln in enumerate(fence.lines, 1):
+                    if ln.lstrip().startswith("#"):
+                        continue
                     scan(entry.rel_path, fence.start_line + off, ln, f"not in {jf_path}")
             for sp in fact.code_spans:
                 scan(entry.rel_path, sp.line, sp.text, f"not in {jf_path}")
         if chk_bodies:
             for r in jf.recipes:
                 for off, ln in enumerate(r.body_lines, 1):
+                    if ln.lstrip().startswith("#"):
+                        continue
                     scan(jf_path, r.line + off, ln, f"in recipe {r.name!r}")
         return diags
 
@@ -180,10 +226,11 @@ def make_docs_unknown_just_recipes_rule(
     return make_rule(id, code, desc, reqs, check, kw, scope="repo", file_scope=scope)
 
 
-def _check_balanced(line: str) -> str | None:
+def _check_mermaid_line(
+    line: str, brace_depth: int, *, is_flowchart: bool
+) -> tuple[int, str | None]:
     in_q, esc, stack = False, False, []
-    pairs = {")": "(", "]": "[", "}": "{"}
-    for ch in line:
+    for idx, ch in enumerate(line):
         if esc:
             esc = False
             continue
@@ -191,13 +238,38 @@ def _check_balanced(line: str) -> str | None:
             esc, in_q = (ch == "\\"), (ch != '"')
         elif ch == '"':
             in_q = True
+        elif (
+            is_flowchart
+            and ch == ">"
+            and not stack
+            and idx > 0
+            and (line[idx - 1].isalnum() or line[idx - 1] == "_")
+            and "]" in line[idx + 1 :]
+        ):
+            stack.append(">")
         elif ch in "([{":
             stack.append(ch)
-        elif ch in ")]}":
-            if not stack or stack[-1] != pairs[ch]:
-                return f"unmatched '{ch}'"
+        elif ch == ")":
+            if not stack or stack[-1] != "(":
+                return brace_depth, "unmatched ')'"
             stack.pop()
-    return "unclosed double quote" if in_q else (f"unclosed '{stack[-1]}'" if stack else None)
+        elif ch == "]":
+            if not stack or stack[-1] not in ("[", ">"):
+                return brace_depth, "unmatched ']'"
+            stack.pop()
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+            elif not stack and brace_depth > 0:
+                brace_depth -= 1
+            else:
+                return brace_depth, "unmatched '}'"
+    if in_q:
+        return brace_depth, "unclosed double quote"
+    if all(ch == "{" for ch in stack):
+        return brace_depth + len(stack), None
+    unclosed = next(ch for ch in reversed(stack) if ch != "{")
+    return brace_depth, f"unclosed '{unclosed}'"
 
 
 def _check_mermaid_fence(
@@ -232,13 +304,15 @@ def _check_mermaid_fence(
             f"mermaid:header:{fence.start_line}",
         )
         return
-    depth, is_seq = 0, (hdr == "sequenceDiagram")
+    depth, brace_depth = 0, 0
+    is_seq = hdr == "sequenceDiagram"
+    is_flowchart = hdr in ("flowchart", "graph")
     for off in range(h_off, len(lines)):
         stripped = lines[off].strip()
         if not stripped or stripped.startswith("%%"):
             continue
         ln_no, tok = fence.start_line + off + 1, stripped.split()[0]
-        if tok in _BLOCK_OPENS:
+        if tok in _BLOCK_OPENS or (is_seq and tok.lower() == "note" and ":" not in stripped):
             depth += 1
         elif tok == "end":
             if depth == 0:
@@ -248,7 +322,8 @@ def _check_mermaid_fence(
         if forbid_html and _HTML_RE.search(stripped):
             err(ln_no, "HTML tags are forbidden in Mermaid diagram", f"mermaid:html:{ln_no}")
         target = stripped.split(":", 1)[0] if is_seq and ":" in stripped else stripped
-        if berr := _check_balanced(target):
+        brace_depth, berr = _check_mermaid_line(target, brace_depth, is_flowchart=is_flowchart)
+        if berr is not None:
             kind = "quote" if "quote" in berr else "bracket"
             err(ln_no, f"Mermaid syntax error: {berr}", f"mermaid:{kind}:{ln_no}")
     if depth > 0:
@@ -256,6 +331,12 @@ def _check_mermaid_fence(
             fence.end_line,
             f"Mermaid diagram has {depth} unclosed block(s)",
             f"mermaid:block:{fence.end_line}",
+        )
+    if brace_depth > 0:
+        err(
+            fence.end_line,
+            f"Mermaid syntax error: {brace_depth} unclosed '{{' block(s)",
+            f"mermaid:bracket:{fence.end_line}",
         )
 
 

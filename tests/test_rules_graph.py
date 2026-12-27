@@ -326,3 +326,212 @@ def test_graph_acyclic_granularities_and_type_checking(tmp_path: Path) -> None:
         )
     )
     assert engine.run(repo, RunOptions(empty_rule_behavior="allow")).ok
+
+
+def test_graph_forbid_partial_files_parity_python_and_cpp(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/acme/__init__.py": "",
+            "src/acme/core.py": "Helper = 1\n",
+            "src/acme/app.py": "from acme import core, Helper\n",
+            "workcell/pkg_a/src/node.cpp": '#include "local.hpp"\n#include <pkg_b/secret.hpp>\n',
+            "workcell/pkg_a/src/local.hpp": "// local\n",
+            "workcell/pkg_b/include/pkg_b/secret.hpp": "// secret\n",
+        },
+    )
+    engine = build_default_engine()
+    engine.register_rule(
+        engine.rule_factories["graph.forbid"](
+            id="py.forbid",
+            code="PF1",
+            source="python",
+            src_roots=["src"],
+            to=["acme.core"],
+        )
+    )
+    engine.register_rule(
+        engine.rule_factories["graph.forbid"](
+            id="cpp.forbid",
+            code="CF1",
+            source="cpp",
+            include_roots=["workcell/*/include"],
+            to=["workcell/pkg_a/src/local.hpp", "workcell/pkg_b/include/pkg_b/secret.hpp"],
+        )
+    )
+    full = engine.run(repo)
+    partial = engine.run(
+        repo,
+        RunOptions(files=("src/acme/app.py", "workcell/pkg_a/src/node.cpp")),
+    )
+    assert [(d.code, d.path, d.subject) for d in partial.diagnostics] == [
+        (d.code, d.path, d.subject) for d in full.diagnostics
+    ]
+    assert len(partial.diagnostics) == 3
+
+
+def test_scoped_cpp_layers_flags_out_of_scope_inventory_header(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "pkg_a/include/pkg_a/api.hpp": "// api\n",
+            "pkg_a/src/impl.cpp": "#include <pkg_a/api.hpp>\n#include <pkg_b/secret.hpp>\n",
+            "pkg_b/include/pkg_b/secret.hpp": "// secret\n",
+        },
+    )
+    res = _run_factory(
+        repo,
+        "graph.layers",
+        id="cpp.lay",
+        code="CL1",
+        source="cpp",
+        under="pkg_a",
+        include_roots=["pkg_a/include", "pkg_b/include"],
+        closed=True,
+        layers=[
+            {"name": "src", "match": ["pkg_a/src"]},
+            {"name": "inc", "match": ["pkg_a/include"]},
+        ],
+    )
+    assert_diagnostics(
+        res,
+        [
+            (
+                "CL1",
+                "pkg_a/src/impl.cpp:2",
+                "unlisted external dependency 'pkg_b/include/pkg_b/secret.hpp'",
+            )
+        ],
+    )
+
+
+def test_graph_acyclic_skips_init_self_edge_for_native_extension(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/__init__.py": "from . import _native_ext\n",
+            "src/pkg/util.py": "x = 1\n",
+        },
+    )
+    res = _run_factory(repo, "graph.acyclic", id="cyc", code="CYC0", src_roots=["src"])
+    assert res.ok and res.diagnostics == ()
+
+
+def test_graph_forbid_symbol_level_allow_and_allow_only(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/ok.py": "from typing import Protocol\n",
+            "src/pkg/mixed.py": "from typing import Protocol, Any\n",
+            "src/pkg/whole.py": "import typing\n",
+        },
+    )
+    res_allow = _run_factory(
+        repo,
+        "graph.forbid",
+        id="f.allow",
+        code="FA1",
+        src_roots=["src"],
+        to=["typing"],
+        allow=["typing.Protocol"],
+    )
+    assert_diagnostics(
+        res_allow,
+        [
+            ("FA1", "src/pkg/mixed.py:1", "typing.Any"),
+            ("FA1", "src/pkg/whole.py:1", "'typing'"),
+        ],
+    )
+
+    res_only = _run_factory(
+        repo,
+        "graph.forbid",
+        id="f.only",
+        code="FO1",
+        src_roots=["src"],
+        allow_only=["typing.Protocol"],
+    )
+    assert_diagnostics(
+        res_only,
+        [
+            ("FO1", "src/pkg/mixed.py:1", "typing.Any"),
+            ("FO1", "src/pkg/whole.py:1", "'typing'"),
+        ],
+    )
+
+
+def test_graph_layers_name_collision_and_sparse_per_layer_exemption(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg_a/core.py": "x = 1\n",
+        },
+    )
+    # Colliding sibling-group name and leaf layer name must raise PlumbConfigError
+    with pytest.raises(PlumbConfigError, match="Duplicate layer or sibling-group"):
+        _run_factory(
+            repo,
+            "graph.layers",
+            id="dup1",
+            code="L1",
+            src_roots=["src"],
+            layers=[
+                {"name": "core", "match": ["pkg_a"]},
+                {"name": "core", "siblings": [{"name": "s1", "match": ["pkg_b"]}]},
+            ],
+        )
+    with pytest.raises(PlumbConfigError, match="Duplicate layer or sibling-group"):
+        _run_factory(
+            repo,
+            "graph.layers",
+            id="dup2",
+            code="L2",
+            src_roots=["src"],
+            layers=[
+                {"name": "grp", "siblings": [{"name": "s1", "match": ["pkg_a"]}]},
+                {"name": "grp", "siblings": [{"name": "s2", "match": ["pkg_b"]}]},
+            ],
+        )
+
+    # Sparse checkout with only src/pkg_a checked out exempts unmapped pkg_b layer from PLUMB901,
+    # while still catching an empty layer inside src/pkg_a!
+    from plumb.core.scanner import ScanOptions
+
+    engine = build_default_engine()
+    engine.register_rule(
+        engine.rule_factories["graph.layers"](
+            id="sparse.lay",
+            code="SL1",
+            src_roots=["src"],
+            layers=[
+                {"name": "a_core", "match": ["pkg_a.core"]},
+                {"name": "a_missing", "match": ["pkg_a.missing"]},
+                {"name": "b_unmapped", "match": ["pkg_b"]},
+            ],
+        )
+    )
+    res = engine.run(repo, RunOptions(scan=ScanOptions(sparse_roots=("src/pkg_a",))))
+    assert_diagnostics(res, [(DEAD_RULE_CODE, "", "layer 'a_missing'")])
+
+
+def test_graph_protected_cpp_root_private_header(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "_priv.hpp": "// root private\n",
+            "main.cpp": '#include "_priv.hpp"\n',
+            "sub/caller.cpp": '#include "../_priv.hpp"\n',
+        },
+    )
+    res = _run_factory(
+        repo,
+        "graph.protected",
+        id="cpp.priv",
+        code="CP1",
+        source="cpp",
+        private_modules=True,
+    )
+    assert_diagnostics(
+        res,
+        [("CP1", "sub/caller.cpp:1", "private module '_priv.hpp' from 'sub/caller.cpp'")],
+    )

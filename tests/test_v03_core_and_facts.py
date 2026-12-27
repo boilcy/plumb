@@ -890,3 +890,125 @@ def test_wave1_modules_strictly_acyclic_even_with_type_checking() -> None:
                     adj[mod].add(target)
 
     assert find_cycles(adj) == []
+
+
+def test_python_typing_any_scoping_shadowing_eager_tc_and_pep695(tmp_path: Path) -> None:
+    src = """\
+import typing as t
+import typing_extensions as te
+
+x: t.Any = 1
+y: te.Any = 2
+
+if t.TYPE_CHECKING:
+    tc_val: t.Any = 3
+
+def shadowed_param(t):
+    return t.Any
+
+def shadowed_assign():
+    t = object()
+    return t.Any
+
+def local_import():
+    import typing as loc
+    z: loc.Any = 4
+
+def other_fn(loc):
+    return loc.Any
+
+comp = [t.Any for t in [object()]]
+"""
+    inv = _build_inventory(tmp_path, {"src/pkg/mod.py": src})
+    store = _MiniFactReader(inv)
+    mod = store.query(PYTHON_MODULE, "src/pkg/mod.py")
+    # Expect ONLY: x: t.Any (eager, !tc), y: te.Any (eager, !tc), tc_val: t.Any (!eager, tc), z: loc.Any (!eager, !tc)
+    summary = [(r.line, r.module, r.eager, r.in_type_checking) for r in mod.typing_any_refs]
+    assert summary == [
+        (4, "typing", True, False),
+        (5, "typing_extensions", True, False),
+        (8, "typing", False, True),
+        (19, "typing", False, False),
+    ]
+
+    # Default graph: excludes TYPE_CHECKING (line 8), includes eager + lazy (lines 4, 5, 19).
+    g_def = store.query(PYTHON_GRAPH_QUERY, PythonGraphParams(src_roots=("src",)))
+    sym_edges = [(e.line, e.dst, e.attrs["stdlib"]) for e in g_def.edges if e.kind == "symbol_ref"]
+    assert sym_edges == [
+        (4, "typing.Any", True),
+        (5, "typing_extensions.Any", False),
+        (19, "typing.Any", True),
+    ]
+
+    # eager_only=True excludes lazy line 19 and TYPE_CHECKING line 8.
+    g_eager = store.query(
+        PYTHON_GRAPH_QUERY, PythonGraphParams(src_roots=("src",), eager_only=True)
+    )
+    assert [(e.line, e.dst) for e in g_eager.edges if e.kind == "symbol_ref"] == [
+        (4, "typing.Any"),
+        (5, "typing_extensions.Any"),
+    ]
+
+    # include_type_checking=True includes line 8.
+    g_tc = store.query(
+        PYTHON_GRAPH_QUERY, PythonGraphParams(src_roots=("src",), include_type_checking=True)
+    )
+    assert any(e.line == 8 and e.dst == "typing.Any" for e in g_tc.edges)
+
+    if sys.version_info >= (3, 12):
+        pep695_src = (
+            "import typing as t\n"
+            "def f[T: t.Any](x: T) -> T:\n    return x\n"
+            "class C[U: t.Any]:\n    pass\n"
+            "type Alias[V: t.Any] = t.Any\n"
+        )
+        inv2 = _build_inventory(tmp_path / "p695", {"src/p.py": pep695_src})
+        mod2 = _MiniFactReader(inv2).query(PYTHON_MODULE, "src/p.py")
+        assert [r.line for r in mod2.typing_any_refs] == [2, 4, 6, 6]
+
+
+def test_cpp_hex_digit_separators_include_next_and_multiline_bcom_include() -> None:
+    source = """\
+#include_next <stdlib.h>
+#include /* multi
+line */ "secret.hpp"
+#include /* multi
+line */ <sys/hdr.hpp>
+int hex_val = 0xFF'FF; class BadHex : public BaseHex {};
+int bin_val = 0b1010'0101; class BadBin : public BaseBin {};
+char c = u8'a';
+#include <v> /*
+*/ const char* fake = "class Fake : public Bad {};";
+"""
+    clean = sanitize_cpp(source)
+    assert len(clean.splitlines()) == len(source.splitlines())
+    includes, classes = extract_cpp_lexical(source, sanitized=clean)
+    assert includes == (
+        CppInclude(2, "secret.hpp", False, False),
+        CppInclude(4, "sys/hdr.hpp", True, False),
+        CppInclude(9, "v", True, False),
+    )
+    assert classes == (
+        CppClass(6, "BadHex", ("BaseHex",)),
+        CppClass(7, "BadBin", ("BaseBin",)),
+    )
+
+
+def test_collapse_node_and_markdown_link_titles_and_angle_brackets(tmp_path: Path) -> None:
+    from plumb.core.graph import collapse_node
+
+    assert collapse_node("pkg.a.b", 2, source="python") == "pkg.a"
+    assert collapse_node("pyproject.toml", 1, source="pyproject") == "pyproject.toml"
+    assert collapse_node("main.cpp", 1, source="cpp") == "main.cpp"
+    assert collapse_node("workcell/pkg_a/src/a.cpp", 2, source="cpp") == "workcell/pkg_a"
+
+    inv = _build_inventory(
+        tmp_path,
+        {
+            "README.md": (
+                "See [a](missing.md 'single title') and [b](<ok.md>) and [c](<sub/my doc.md> \"dbl\").\n"
+            )
+        },
+    )
+    md = extract_markdown(inv.get("README.md"), inv)  # type: ignore[arg-type]
+    assert [lk.raw_target for lk in md.links] == ["missing.md", "ok.md", "sub/my doc.md"]

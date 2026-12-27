@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from plumb._version import __version__
 from plumb.core.baseline import diagnostic_fingerprint
@@ -16,7 +18,13 @@ SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 
 
-def format_text(result: RunResult, *, verbose: bool = False, fail_on: Severity = "error") -> str:
+def format_text(
+    result: RunResult,
+    *,
+    verbose: bool = False,
+    fail_on: Severity = "error",
+    updated_baseline: Path | None = None,
+) -> str:
     """Format a RunResult as concise terminal text (showing fix_hint by default)."""
     extra_parts = [
         f"{len(v)} {lbl}"
@@ -48,9 +56,16 @@ def format_text(result: RunResult, *, verbose: bool = False, fail_on: Severity =
             f"plumb: {status} ({len(result.rules_executed)} rule(s), {result.files_scanned} file(s) scanned, {len(result.diagnostics)} violation(s), {n_err} error(s){extra})"
         )
     if result.resolved_baseline:
-        lines.append(
-            f"plumb: {len(result.resolved_baseline)} baseline entry/entries resolved; run 'plumb check --baseline <file> --update-baseline' to shrink baseline"
-        )
+        if updated_baseline is not None:
+            lines.append(
+                f"plumb: updated baseline {updated_baseline} "
+                f"(removed {len(result.resolved_baseline)} resolved entry/entries)"
+            )
+        else:
+            lines.append(
+                f"plumb: {len(result.resolved_baseline)} baseline entry/entries resolved; "
+                "run 'plumb check --baseline <file> --update-baseline' to shrink baseline"
+            )
     if verbose and result.rule_stats:
         lines.append("rule stats:")
         lines.extend(
@@ -100,7 +115,8 @@ def format_sarif(result: RunResult, *, tool_version: str = __version__) -> str:
             if d.fix_hint:
                 desc["help"] = {"text": d.fix_hint}
             rules_by_code[d.code] = desc
-        phys: dict[str, Any] = {"artifactLocation": {"uri": d.path or "."}}
+        uri = quote(d.path, safe="/") if d.path else "."
+        phys: dict[str, Any] = {"artifactLocation": {"uri": uri}}
         if d.line is not None and d.line >= 1:
             reg: dict[str, Any] = {"startLine": d.line}
             if d.column is not None and d.column >= 1:

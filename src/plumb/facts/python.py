@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterator
 from dataclasses import dataclass
 import io
 from pathlib import PurePosixPath
@@ -69,6 +70,15 @@ class PythonComment:
 
 
 @dataclass(frozen=True, slots=True)
+class TypingAnyRef:
+    line: int
+    col: int
+    module: str
+    eager: bool
+    in_type_checking: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PythonModuleFact:
     rel_path: str
     syntax_error: str | None
@@ -78,7 +88,7 @@ class PythonModuleFact:
     calls: tuple[PythonCall, ...]
     comments: tuple[PythonComment, ...]
     string_constants: tuple[tuple[int, str], ...]
-    typing_any_refs: tuple[tuple[int, int], ...] = ()
+    typing_any_refs: tuple[TypingAnyRef, ...] = ()
 
 
 def _extract_python_ast(entry: FileEntry, _inventory: Inventory) -> PythonAstFact:
@@ -107,11 +117,13 @@ def _extract_comments(source: str) -> tuple[PythonComment, ...]:
     return tuple(sorted(out, key=lambda c: (c.line, c.col)))
 
 
-def _is_tc(expr: ast.expr, typing_aliases: set[str]) -> bool:
+def _is_tc(expr: ast.expr, typing_aliases: dict[str, str]) -> bool:
     if isinstance(expr, ast.Name):
         return expr.id == "TYPE_CHECKING"
     if isinstance(expr, ast.Attribute) and expr.attr == "TYPE_CHECKING":
-        return isinstance(expr.value, ast.Name) and expr.value.id in (typing_aliases | {"typing"})
+        return isinstance(expr.value, ast.Name) and expr.value.id in (
+            set(typing_aliases) | {"typing"}
+        )
     if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
         return any(_is_tc(v, typing_aliases) for v in expr.values)
     return False
@@ -148,6 +160,40 @@ def _literal_kwargs(call: ast.Call) -> tuple[tuple[str, Any], ...]:
     return tuple(items)
 
 
+def _bound_names(target: ast.AST) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            yield from _bound_names(elt)
+    elif isinstance(target, ast.Starred):
+        yield from _bound_names(target.value)
+
+
+def _shadow_names(
+    names: Iterator[str] | tuple[str, ...],
+    aliases: dict[str, str],
+    typing_aliases: dict[str, str],
+) -> None:
+    for name in names:
+        aliases.pop(name, None)
+        typing_aliases.pop(name, None)
+
+
+def _arg_names(args: ast.arguments) -> Iterator[str]:
+    for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg):
+        if arg is not None:
+            yield arg.arg
+
+
+def _type_param_names(node: ast.AST) -> tuple[str, ...]:
+    return tuple(
+        tp.name
+        for tp in getattr(node, "type_params", ())
+        if isinstance(getattr(tp, "name", None), str)
+    )
+
+
 def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
     ast_fact = store.fact(PYTHON_AST, rel_path)
     comments = _extract_comments(ast_fact.source)
@@ -161,8 +207,7 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
     functions: list[PythonFunction] = []
     calls: list[PythonCall] = []
     strings: list[tuple[int, str]] = []
-    typing_aliases: set[str] = set()
-    any_refs: list[tuple[int, int, str]] = []
+    any_refs: list[TypingAnyRef] = []
 
     def visit(
         node: ast.AST,
@@ -170,6 +215,7 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
         in_tc: bool,
         scope_stack: tuple[str, ...],
         aliases: dict[str, str],
+        typing_aliases: dict[str, str],
         enclosing_fn: str | None,
     ) -> None:
         if isinstance(node, ast.Import):
@@ -178,7 +224,9 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
                 bound = alias.asname or alias.name.split(".", 1)[0]
                 aliases[bound] = alias.name if alias.asname else bound
                 if alias.name in ("typing", "typing_extensions"):
-                    typing_aliases.add(alias.asname or alias.name)
+                    typing_aliases[alias.asname or alias.name] = alias.name
+                else:
+                    typing_aliases.pop(bound, None)
                 imports.append(
                     PythonImport(
                         ln, col, alias.name, (), ((alias.name, alias.asname),), 0, eager, in_tc
@@ -188,9 +236,9 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name != "*":
-                    aliases[alias.asname or alias.name] = (
-                        f"{node.module}.{alias.name}" if node.module else alias.name
-                    )
+                    bound = alias.asname or alias.name
+                    aliases[bound] = f"{node.module}.{alias.name}" if node.module else alias.name
+                    typing_aliases.pop(bound, None)
             names = tuple(a.name for a in node.names)
             pairs = tuple((a.name, a.asname) for a in node.names)
             imports.append(
@@ -229,18 +277,95 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
             isinstance(node, ast.Attribute)
             and node.attr == "Any"
             and isinstance(node.value, ast.Name)
+            and (mod_name := typing_aliases.get(node.value.id)) is not None
         ):
-            any_refs.append((node.lineno, node.col_offset + 1, node.value.id))
+            any_refs.append(TypingAnyRef(node.lineno, node.col_offset + 1, mod_name, eager, in_tc))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             strings.append((node.lineno, node.value))
+            return
+        if isinstance(node, ast.Assign):
+            visit(node.value, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            for tgt in node.targets:
+                visit(tgt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+                _shadow_names(_bound_names(tgt), aliases, typing_aliases)
+            return
+        if isinstance(node, ast.AnnAssign):
+            visit(node.annotation, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            if node.value is not None:
+                visit(node.value, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            visit(node.target, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            _shadow_names(_bound_names(node.target), aliases, typing_aliases)
+            return
+        if isinstance(node, ast.NamedExpr):
+            visit(node.value, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            _shadow_names(_bound_names(node.target), aliases, typing_aliases)
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            visit(node.iter, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            _shadow_names(_bound_names(node.target), aliases, typing_aliases)
+            for stmt in (*node.body, *node.orelse):
+                visit(stmt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            return
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                visit(
+                    item.context_expr,
+                    eager,
+                    in_tc,
+                    scope_stack,
+                    aliases,
+                    typing_aliases,
+                    enclosing_fn,
+                )
+                if item.optional_vars is not None:
+                    _shadow_names(_bound_names(item.optional_vars), aliases, typing_aliases)
+            for stmt in node.body:
+                visit(stmt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is not None:
+                visit(node.type, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            ex_aliases, ex_typing = dict(aliases), dict(typing_aliases)
+            if node.name:
+                _shadow_names((node.name,), ex_aliases, ex_typing)
+            for stmt in node.body:
+                visit(stmt, eager, in_tc, scope_stack, ex_aliases, ex_typing, enclosing_fn)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_aliases, comp_typing = dict(aliases), dict(typing_aliases)
+            for idx, gen in enumerate(node.generators):
+                iter_al = aliases if idx == 0 else comp_aliases
+                iter_ty = typing_aliases if idx == 0 else comp_typing
+                visit(gen.iter, eager, in_tc, scope_stack, iter_al, iter_ty, enclosing_fn)
+                _shadow_names(_bound_names(gen.target), comp_aliases, comp_typing)
+                for cond in gen.ifs:
+                    visit(cond, eager, in_tc, scope_stack, comp_aliases, comp_typing, enclosing_fn)
+            if isinstance(node, ast.DictComp):
+                visit(node.key, eager, in_tc, scope_stack, comp_aliases, comp_typing, enclosing_fn)
+                visit(
+                    node.value, eager, in_tc, scope_stack, comp_aliases, comp_typing, enclosing_fn
+                )
+            else:
+                visit(node.elt, eager, in_tc, scope_stack, comp_aliases, comp_typing, enclosing_fn)
             return
         if isinstance(node, ast.ClassDef):
             bases = tuple(ast.unparse(b) for b in node.bases)
             decs = tuple(ast.unparse(d) for d in node.decorator_list)
             classes.append(PythonClass(node.lineno, node.name, bases, decs))
-            cls_aliases, cls_scope = dict(aliases), (*scope_stack, node.name)
-            for child in ast.iter_child_nodes(node):
-                visit(child, eager, in_tc, cls_scope, cls_aliases, enclosing_fn)
+            type_params = getattr(node, "type_params", ())
+            tp_aliases, tp_typing = dict(aliases), dict(typing_aliases)
+            _shadow_names(_type_param_names(node), tp_aliases, tp_typing)
+            for dec in node.decorator_list:
+                visit(dec, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            for tp in type_params:
+                visit(tp, eager, in_tc, scope_stack, tp_aliases, tp_typing, enclosing_fn)
+            for hdr in (*node.bases, *node.keywords):
+                visit(hdr, eager, in_tc, scope_stack, tp_aliases, tp_typing, enclosing_fn)
+            cls_aliases, cls_typing = dict(tp_aliases), dict(tp_typing)
+            cls_scope = (*scope_stack, node.name)
+            for stmt in node.body:
+                visit(stmt, eager, in_tc, cls_scope, cls_aliases, cls_typing, enclosing_fn)
+            _shadow_names((node.name,), aliases, typing_aliases)
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             decs = tuple(ast.unparse(d) for d in node.decorator_list)
@@ -249,20 +374,35 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
             functions.append(PythonFunction(node.lineno, node.name, qualname, is_async, decs))
             args = node.args
             all_args = (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
-            header = (*node.decorator_list, *args.defaults, *args.kw_defaults, node.returns)
-            for expr in (*header, *(x.annotation for x in all_args if x)):
+            for expr in (*node.decorator_list, *args.defaults, *args.kw_defaults):
                 if expr is not None:
-                    visit(expr, eager, in_tc, scope_stack, aliases, enclosing_fn)
-            fn_aliases, fn_scope = dict(aliases), (*scope_stack, node.name)
+                    visit(expr, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            type_params = getattr(node, "type_params", ())
+            ann_aliases, ann_typing = dict(aliases), dict(typing_aliases)
+            _shadow_names(_type_param_names(node), ann_aliases, ann_typing)
+            for tp in type_params:
+                visit(tp, eager, in_tc, scope_stack, ann_aliases, ann_typing, enclosing_fn)
+            for expr in (*(x.annotation for x in all_args if x), node.returns):
+                if expr is not None:
+                    visit(expr, eager, in_tc, scope_stack, ann_aliases, ann_typing, enclosing_fn)
+            fn_aliases, fn_typing = dict(ann_aliases), dict(ann_typing)
+            _shadow_names(_arg_names(args), fn_aliases, fn_typing)
+            fn_scope = (*scope_stack, node.name)
             for stmt in node.body:
-                visit(stmt, False, in_tc, fn_scope, fn_aliases, qualname)
+                visit(stmt, False, in_tc, fn_scope, fn_aliases, fn_typing, qualname)
+            _shadow_names((node.name,), aliases, typing_aliases)
             return
         if isinstance(node, ast.Lambda):
-            for child in ast.iter_child_nodes(node):
-                visit(child, False, in_tc, scope_stack, dict(aliases), enclosing_fn)
+            args = node.args
+            for expr in (*args.defaults, *args.kw_defaults):
+                if expr is not None:
+                    visit(expr, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
+            lam_aliases, lam_typing = dict(aliases), dict(typing_aliases)
+            _shadow_names(_arg_names(args), lam_aliases, lam_typing)
+            visit(node.body, False, in_tc, scope_stack, lam_aliases, lam_typing, enclosing_fn)
             return
         if isinstance(node, ast.If):
-            visit(node.test, eager, in_tc, scope_stack, aliases, enclosing_fn)
+            visit(node.test, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
             pos, test = _is_tc(node.test, typing_aliases), node.test
             is_not = isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
             if pos or (is_not and _is_tc(test.operand, typing_aliases)):
@@ -270,15 +410,15 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
                     (node.body, node.orelse) if pos else (node.orelse, node.body)
                 )
                 for stmt in tc_branch:
-                    visit(stmt, False, True, scope_stack, aliases, enclosing_fn)
+                    visit(stmt, False, True, scope_stack, aliases, typing_aliases, enclosing_fn)
                 for stmt in live_branch:
-                    visit(stmt, eager, in_tc, scope_stack, aliases, enclosing_fn)
+                    visit(stmt, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
                 return
         for child in ast.iter_child_nodes(node):
-            visit(child, eager, in_tc, scope_stack, aliases, enclosing_fn)
+            visit(child, eager, in_tc, scope_stack, aliases, typing_aliases, enclosing_fn)
 
-    visit(ast_fact.tree, True, False, (), {}, None)
-    resolved_any = tuple(sorted((ln, col) for ln, col, name in any_refs if name in typing_aliases))
+    visit(ast_fact.tree, True, False, (), {}, {}, None)
+    sorted_any = tuple(sorted(any_refs, key=lambda r: (r.line, r.col, r.module)))
     return PythonModuleFact(
         ast_fact.rel_path,
         None,
@@ -288,7 +428,7 @@ def _query_python_module(store: FactReader, rel_path: str) -> PythonModuleFact:
         tuple(sorted(calls, key=lambda x: (x.line, x.col))),
         comments,
         tuple(strings),
-        resolved_any,
+        sorted_any,
     )
 
 

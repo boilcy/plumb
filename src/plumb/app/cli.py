@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import os
 from pathlib import Path
 import sys
 
@@ -23,6 +24,7 @@ from plumb.core.baseline import (
     shrink_baseline,
 )
 from plumb.core.glob import PlumbConfigError
+from plumb.core.model import GOVERNANCE_CODES
 from plumb.core.scanner import explain_path, scan_repo
 from plumb.core.store import FactStore
 
@@ -94,7 +96,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
     cfiles = None
     if args.files is not None:
         cfiles = tuple(
-            p if p.is_absolute() else (p.resolve() if not (root / p).exists() and p.exists() else p)
+            p
+            if p.is_absolute()
+            else (
+                Path(os.path.normpath(str(p.absolute())))
+                if not (root / p).exists() and (p.exists() or p.is_symlink())
+                else p
+            )
             for p in args.files
         )
     opts = ld.to_run_options(
@@ -108,6 +116,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     )
     res = engine.run(root, opts)
 
+    updated_baseline: Path | None = None
     if args.update_baseline and b_path and b_obj and res.resolved_baseline:
         shrunk = shrink_baseline(
             b_obj,
@@ -115,13 +124,18 @@ def _cmd_check(args: argparse.Namespace) -> int:
             active_codes=args.rules,
         )
         save_baseline(shrunk, b_path)
+        updated_baseline = b_path
 
     if args.fmt == "json":
         print(format_json(res, fail_on=fail_on))
     elif args.fmt == "sarif":
         print(format_sarif(res))
     else:
-        print(format_text(res, verbose=args.verbose, fail_on=fail_on))
+        print(
+            format_text(
+                res, verbose=args.verbose, fail_on=fail_on, updated_baseline=updated_baseline
+            )
+        )
     return 1 if res.failed(fail_on) else 0
 
 
@@ -136,7 +150,8 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     )
     res = engine.run(root, opts)
     out = args.output if args.output.is_absolute() else (root / args.output)
-    base = baseline_from_diagnostics(res.diagnostics)
+    freezable = [d for d in res.diagnostics if d.code not in GOVERNANCE_CODES]
+    base = baseline_from_diagnostics(freezable)
     save_baseline(base, out)
     print(f"plumb: froze {len(base.entries)} violation(s) -> {out}")
     return 0

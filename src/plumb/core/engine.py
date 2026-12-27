@@ -14,6 +14,7 @@ from plumb.core.glob import PlumbConfigError
 from plumb.core.graph import GraphSource, find_cycles
 from plumb.core.model import (
     DEAD_RULE_CODE,
+    GOVERNANCE_CODES,
     STALE_CONFIG_CODE,
     UNUSED_SUPPRESSION_CODE,
     BaselineEntry,
@@ -160,7 +161,7 @@ class PlumbEngine:
                 inspected, exc_hits = store.end_rule()
             fsc = rule.file_scope
             stale: list[str] = []
-            if not inv.partial and fsc and fsc.exclude_globs and inspected:
+            if not inv.partial and fsc and fsc.exclude_globs and (inspected or exc_hits):
                 for pat in fsc.exclude_globs:
                     if pat not in exc_hits and inv.scope_intersects_sparse(
                         FileScope(include_globs=(pat,))
@@ -205,7 +206,8 @@ class PlumbEngine:
         tuple[Diagnostic, ...],
         tuple[BaselineEntry, ...],
     ]:
-        diags: list[Diagnostic] = []
+        rule_diags: list[Diagnostic] = []
+        gov_diags: list[Diagnostic] = []
         suppressed: list[Diagnostic] = []
         used: set[int] = set()
         for diag in raw:
@@ -213,8 +215,10 @@ class PlumbEngine:
             if hit is not None:
                 used.add(hit)
                 suppressed.append(diag)
+            elif diag.code in GOVERNANCE_CODES:
+                gov_diags.append(diag)
             else:
-                diags.append(diag)
+                rule_diags.append(diag)
 
         unused = (
             ()
@@ -228,7 +232,7 @@ class PlumbEngine:
         if options.strict_suppressions and not partial:
             for s in unused:
                 msg = f"unused suppression for {s.code!r} (reason: {s.reason!r}); remove stale suppression"
-                diags.append(
+                gov_diags.append(
                     _gov_diag(
                         UNUSED_SUPPRESSION_CODE,
                         s.path_glob,
@@ -246,13 +250,13 @@ class PlumbEngine:
                 frozenset() if partial else (covered if is_filtered and not all_ran else None)
             )
             new_diags, frozen, resolved = apply_baseline(
-                diags, options.baseline, active_codes=active_codes
+                rule_diags, options.baseline, active_codes=active_codes
             )
-            diags = list(new_diags)
+            rule_diags = list(new_diags)
             if options.strict_baseline and not partial:
                 for entry in resolved:
                     msg = f"resolved baseline entry {entry.code} ({entry.fingerprint}); shrink baseline"
-                    diags.append(
+                    gov_diags.append(
                         _gov_diag(
                             STALE_CONFIG_CODE,
                             entry.path,
@@ -262,7 +266,7 @@ class PlumbEngine:
                             "Run 'plumb check --baseline <file> --update-baseline'.",
                         )
                     )
-        return diags, suppressed, unused, frozen, resolved
+        return [*rule_diags, *gov_diags], suppressed, unused, frozen, resolved
 
     def _audit_rule_health(
         self,

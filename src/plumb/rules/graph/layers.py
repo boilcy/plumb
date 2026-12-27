@@ -6,9 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError
+from plumb.core.glob import PlumbConfigError, normalize_rel_path
 from plumb.core.graph import GraphSource, is_internal_edge, shortest_path
-from plumb.core.model import DEAD_RULE_CODE, Diagnostic, FactReader, Rule
+from plumb.core.model import DEAD_RULE_CODE, Diagnostic, FactReader, FileScope, Rule
 from plumb.core.validate import require_bool, require_mapping, require_str, require_str_list
 from plumb.rules._common import make_rule, pop_meta, pop_scope
 from plumb.rules.graph._resolve import (
@@ -62,8 +62,8 @@ def _parse_layers(raw_layers: Any) -> tuple[tuple[_LayerDef, ...], dict[str, set
     seen: set[str] = set()
 
     def add_leaf(layer: _LayerDef) -> None:
-        if layer.name in seen:
-            raise PlumbConfigError(f"Duplicate layer name {layer.name!r}")
+        if layer.name in seen or layer.name in groups:
+            raise PlumbConfigError(f"Duplicate layer or sibling-group name {layer.name!r}")
         seen.add(layer.name)
         leafs.append(layer)
 
@@ -84,6 +84,8 @@ def _parse_layers(raw_layers: Any) -> tuple[tuple[_LayerDef, ...], dict[str, set
             members.add(layer.name)
         if "name" in tbl:
             gname = require_str(tbl["name"], f"{ctx}.name", strip=True)
+            if gname in seen or gname in groups:
+                raise PlumbConfigError(f"Duplicate layer or sibling-group name {gname!r}")
             groups[gname] = members
 
     allowed: dict[str, set[str]] = {}
@@ -103,6 +105,27 @@ def _parse_layers(raw_layers: Any) -> tuple[tuple[_LayerDef, ...], dict[str, set
                 )
         allowed[layer.name] = resolved
     return tuple(leafs), allowed
+
+
+def _layer_intersects_sparse(
+    layer: _LayerDef, store: FactReader, source: str, gparams: Any
+) -> bool:
+    if not store.inventory.sparse_roots:
+        return True
+    src_roots: tuple[str, ...] = getattr(gparams, "src_roots", ())
+    for matcher in layer.matchers:
+        if matcher.kind == "regex":
+            return True
+        if source == "python":
+            mod_path = matcher.pattern.replace(".", "/")
+            for sr in src_roots or ("",):
+                nsr = normalize_rel_path(sr)
+                cand = f"{nsr}/{mod_path}" if nsr else mod_path
+                if store.inventory.scope_intersects_sparse(FileScope(include_globs=(cand,))):
+                    return True
+        elif store.inventory.scope_intersects_sparse(FileScope(include_globs=(matcher.pattern,))):
+            return True
+    return False
 
 
 def make_graph_layers_rule(
@@ -174,7 +197,11 @@ def make_graph_layers_rule(
         if graph.nodes and not allow_empty and store.inventory.scope_intersects_sparse(scope):
             base_path = scope.under if scope and scope.under else ""
             for layer in leafs:
-                if not layer.optional and counts[layer.name] == 0:
+                if (
+                    not layer.optional
+                    and counts[layer.name] == 0
+                    and _layer_intersects_sparse(layer, store, source, gparams)
+                ):
                     msg = f"layer {layer.name!r} in rule {id!r} matched 0 nodes; check match or set optional = true"
                     err(base_path, msg, f"empty_layer:{id}:{layer.name}", diag_code=DEAD_RULE_CODE)
 

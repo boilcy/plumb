@@ -10,7 +10,9 @@ from plumb.core.model import Extractor, FileEntry, Inventory
 
 _FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)((?:(?!\1).)*?)\1")
-_LINK_RE = re.compile(r'!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+_LINK_RE = re.compile(
+    r"""!?\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"""
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +113,9 @@ def extract_markdown(entry: FileEntry, _inventory: Inventory) -> MarkdownFact:
             code_spans.append(MarkdownCodeSpan(line=line_no, text=_trim_code_span(m.group(2))))
         prose = _INLINE_CODE_RE.sub("", line)
         for m in _LINK_RE.finditer(prose):
-            links.append(MarkdownLink(line=line_no, raw_target=m.group(1).strip()))
+            raw_target = (m.group(1) or m.group(2) or "").strip()
+            if raw_target:
+                links.append(MarkdownLink(line=line_no, raw_target=raw_target))
 
     if open_start is not None:
         fences.append(MarkdownFence(open_start, len(raw_lines), open_lang, tuple(open_lines)))

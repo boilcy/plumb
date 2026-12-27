@@ -392,3 +392,182 @@ def test_integrity_manifest_traversal_and_value_parity_and_config_glob(
             ("CFG1", "src/excluded.py", "not covered"),
         ],
     )
+
+
+def test_docs_broken_links_security_query_and_root_relative(tmp_path: Path) -> None:
+    (tmp_path / "outside.txt").write_text("secret\n", encoding="utf-8")
+    repo = make_repo(
+        tmp_path,
+        {
+            "docs/ok.md": "line1\nline2\n",
+            "docs/index.md": (
+                "Root rel ok: [ok](/docs/ok.md?raw=true#L1-L2)\n"
+                "Root rel oob: [oob](/docs/ok.md?raw=true#L1-L9)\n"
+                "Abs os path: [passwd](/etc/passwd)\n"
+                "Escape rel: [esc](../../outside.txt#L1)\n"
+                "Escape span: `../outside.txt`\n"
+            ),
+        },
+    )
+    res = _run(
+        repo,
+        "docs.broken_links",
+        id="d.sec",
+        code="DOC1",
+        check_line_ranges=True,
+        check_code_spans=True,
+    )
+    assert_diagnostics(
+        res,
+        [
+            ("DOC1", "docs/index.md:2", "out of bounds"),
+            ("DOC1", "docs/index.md:3", "broken local link '/etc/passwd'"),
+            ("DOC1", "docs/index.md:4", "escapes repository root"),
+            ("DOC1", "docs/index.md:5", "escapes repository root"),
+        ],
+    )
+
+
+def test_docs_mermaid_multiline_braces_asymmetric_and_sequence_notes(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "docs/diagrams.md": (
+                "```mermaid\n"
+                "classDiagram\n"
+                "    class Animal {\n"
+                "        +String name\n"
+                "        +makeSound()\n"
+                "    }\n"
+                "```\n"
+                "```mermaid\n"
+                "erDiagram\n"
+                "    USER {\n"
+                "        int id PK\n"
+                "    }\n"
+                "```\n"
+                "```mermaid\n"
+                "stateDiagram-v2\n"
+                "    state Active {\n"
+                "        [*] --> Running\n"
+                "    }\n"
+                "```\n"
+                "```mermaid\n"
+                "flowchart LR\n"
+                "    A>Asymmetric Label] --> B[End]\n"
+                "```\n"
+                "```mermaid\n"
+                "sequenceDiagram\n"
+                "    note right of Alice\n"
+                "        Multi-line note\n"
+                "    end note\n"
+                "    Note left of Bob: Single line note\n"
+                "```\n"
+                "```mermaid\n"
+                "classDiagram\n"
+                "    class Unclosed {\n"
+                "        +int x\n"
+                "```\n"
+            )
+        },
+    )
+    res = _run(repo, "docs.mermaid_syntax", id="mmd", code="DOC3")
+    assert_diagnostics(res, [("DOC3", "docs/diagrams.md:35", "unclosed '{'")])
+
+
+def test_docs_just_shell_fences_only_comments_and_dead_scope_plumb901(tmp_path: Path) -> None:
+    from plumb.core.model import DEAD_RULE_CODE
+
+    repo = make_repo(
+        tmp_path,
+        {
+            "justfile": "test:\n    echo ok\n",
+            "pyproject.toml": '[tool.cov]\ninclude = ["src/**"]\n',
+            "docs/a.md": (
+                "```python\n"
+                'msg = "just bogus_in_python"\n'
+                "```\n"
+                "```bash\n"
+                "# just commented_out\n"
+                "just test\n"
+                "just real_missing\n"
+                "```\n"
+            ),
+        },
+    )
+    r_just = _run(repo, "docs.unknown_just_recipes", id="j1", code="DOC2")
+    assert_diagnostics(r_just, [("DOC2", "docs/a.md:7", "just real_missing")])
+
+    # Empty target scopes must emit PLUMB901 instead of being masked by reading justfile/pyproject.toml!
+    r_dead_just = _run(repo, "docs.unknown_just_recipes", id="j.dead", code="DOC2", under="no_docs")
+    assert_diagnostics(r_dead_just, [(DEAD_RULE_CODE, "no_docs", "inspected 0 files")])
+
+    r_dead_cov = _run(
+        repo,
+        "config.glob_coverage",
+        id="c.dead",
+        code="CFG1",
+        under="no_src",
+        config_path="pyproject.toml",
+        include_key="tool.cov.include",
+    )
+    assert_diagnostics(r_dead_cov, [(DEAD_RULE_CODE, "no_src", "inspected 0 files")])
+
+
+def test_python_forbid_calls_tc_not_and_negative_kwargs_and_blank_validation(
+    tmp_path: Path,
+) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/m.py": (
+                "from typing import TYPE_CHECKING\n"
+                "import time\n"
+                "if TYPE_CHECKING and True:\n"
+                "    time.sleep(1)\n"
+                "if not TYPE_CHECKING:\n"
+                "    time.sleep(2)\n"
+                "time.sleep(timeout=-1)\n"
+                "time.sleep(timeout=-2)\n"
+            )
+        },
+    )
+    res = _run(
+        repo,
+        "python.forbid_calls",
+        id="c.neg",
+        code="CALL9",
+        calls=["time.sleep"],
+        allow_when_kwargs={"timeout": -1},
+    )
+    assert_diagnostics(
+        res,
+        [
+            ("CALL9", "src/m.py:6", "time.sleep"),
+            ("CALL9", "src/m.py:8", "time.sleep"),
+        ],
+    )
+    with pytest.raises(PlumbConfigError, match="empty strings"):
+        _run(repo, "python.forbid_calls", id="bad", code="CALL0", calls=["   "])
+
+
+def test_value_parity_skips_unchecked_out_sparse_sources(tmp_path: Path) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "pkg_a/pyproject.toml": '[project]\nversion = "1.0.0"\n',
+        },
+    )
+    res = _run(
+        repo,
+        "integrity.value_parity",
+        id="par.sparse",
+        code="PAR1",
+        label="version",
+        sources=[
+            {"path": "pkg_a/pyproject.toml", "format": "toml", "key": "project.version"},
+            {"path": "pkg_b/pyproject.toml", "format": "toml", "key": "project.version"},
+        ],
+        options=RunOptions(scan=ScanOptions(sparse_roots=("pkg_a",))),
+    )
+    assert res.ok and res.diagnostics == ()

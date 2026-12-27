@@ -16,7 +16,7 @@ from plumb.core.model import Extractor, FileEntry, Inventory
 
 CPP_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ipp", ".inl", ".tpp")
 _ATTRS = frozenset({"__attribute__", "__declspec", "alignas"})
-_INC_RE = re.compile(r'^\s*(?:#|%:)\s*include\s*(?:<([^>\n]+)>|"([^"\n]+)"|(.+))')
+_INC_RE = re.compile(r'^\s*(?:#|%:)\s*include\b\s*(?:<([^>\n]+)>|"([^"\n]+)"|(.+))')
 _CLS_RE, _ID_RE, _WS_RE = (
     re.compile(r"\b(?:class|struct)\b"),
     re.compile(r"[A-Za-z_]\w*"),
@@ -32,7 +32,9 @@ _TOK_RE = re.compile(
     r"(?P<nl>\n)|(?P<cont>\\\n)|(?P<lcom>//(?:\\\n|[^\n])*)|(?P<bcom>/\*[\s\S]*?(?:\*/|$))"
     r'|(?P<raw>(?<!\w)(?:u8|u|U|L)?R"([^\s()\\]{0,16})\((?:[\s\S]*?\)\6"|[\s\S]*))'
     r'|(?P<dstr>"(?:\\[\s\S]|[^"\\\n])*"?)'
-    r"|(?P<cstr>(?<!\d)'(?:\\[\s\S]|[^'\\\n])*'?)|(?P<ws>[ \t\v\f]+)|(?P<hash>#|%(?:\\\n)*:)"
+    r"|(?P<num>(?<!\w)(?:0[xX][0-9a-fA-F](?:'?[0-9a-fA-F])*(?:\.[0-9a-fA-F](?:'?[0-9a-fA-F])*)?|0[bB][01](?:'?[01])*|\d(?:'?\d)*))"
+    r"|(?P<cstr>(?<!\w)(?:u8|[uUL])?'(?:\\[\s\S]|[^'\\\n])*')"
+    r"|(?P<ws>[ \t\v\f]+)|(?P<hash>#|%(?:\\\n)*:)"
 )
 
 
@@ -76,14 +78,18 @@ def sanitize_cpp(source: str) -> str:
             pos, state = end, 3
             continue
         kind, tok, pos = m.lastgroup, m.group(0), m.end()
-        if kind in ("nl", "cont", "ws", "hash") or (kind == "dstr" and state == 2):
+        if kind in ("nl", "cont", "ws", "hash", "num") or (kind == "dstr" and state == 2):
             out.append(tok)
             if kind == "nl":
                 state = 0
             elif kind == "hash":
                 state = 1 if state == 0 else (3 if state == 1 else state)
+            elif kind == "num":
+                state = 3
             elif kind == "dstr":
                 state = 0 if tok.endswith("\n") else 3
+        elif kind == "bcom" and state in (1, 2) and "\n" in tok:
+            out.append("".join("\\\n" if c == "\n" else " " for c in tok))
         else:
             out.append("".join("\n" if c == "\n" else " " for c in tok))
             if kind == "bcom" and "\n" in tok:
@@ -267,8 +273,17 @@ def resolve_cpp_include(
         for root in (*([] if is_system else [pdir]), *include_roots):
             nr = normalize_rel_path(root)
             cand = posixpath.normpath(f"{nr}/{nh}" if nr else nh)
-            if not cand.startswith("..") and inventory.get(cand) is not None:
+            if cand.startswith(".."):
+                continue
+            if inventory.get(cand) is not None:
                 return cand, True
+            if inventory.partial:
+                full = inventory.root / cand
+                try:
+                    if full.is_file() and full.resolve().is_relative_to(inventory.root):
+                        return cand, True
+                except (OSError, RuntimeError):
+                    continue
     return nh, False
 
 

@@ -250,3 +250,79 @@ def test_dogfood_plumb_repo_and_precommit_hooks() -> None:
     hooks = (repo_root / ".pre-commit-hooks.yaml").read_text(encoding="utf-8")
     assert "id: plumb-check" in hooks and "plumb check --files" in hooks
     assert "id: plumb-check-repo" in hooks and "pass_filenames: false" in hooks
+
+
+def test_cli_freeze_filters_governance_update_baseline_message_sarif_uri_and_bad_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "src/pkg/a.py": "import forbidden_pkg\n",
+            "docs/my guide #1.md": "See [missing](gone.md)\n",
+            "pyproject.toml": '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+            "plumb.toml": (
+                "[[rules]]\n"
+                'id = "no.forb"\ncode = "E001"\ntype = "graph.forbid"\n'
+                'src_roots = ["src"]\nto = ["forbidden_pkg"]\n'
+                'exclude_globs = ["src/stale_never_matches.py"]\n'
+                "[[rules]]\n"
+                'id = "docs"\ncode = "DOC1"\ntype = "docs.broken_links"\n'
+            ),
+        },
+    )
+    bpath = repo / ".plumb-baseline.json"
+    # Freeze excludes PLUMB902 stale_exclude warning so strict-baseline immediately passes!
+    assert main(["freeze", str(repo)]) == 0
+    capsys.readouterr()
+    entries = json.loads(bpath.read_text(encoding="utf-8"))["entries"]
+    assert all(not e["code"].startswith("PLUMB9") for e in entries)
+    assert main(["check", str(repo), "--baseline", str(bpath), "--strict-baseline"]) == 0
+    capsys.readouterr()
+
+    # SARIF percent-encodes spaces and '#' in artifactLocation.uri
+    assert main(["check", str(repo), "--rule", "DOC1", "--format", "sarif"]) == 1
+    sarif = json.loads(capsys.readouterr().out)
+    uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"][
+        "uri"
+    ]
+    assert uri == "docs/my%20guide%20%231.md"
+
+    # --update-baseline prints 'updated baseline' rather than telling user to re-run --update-baseline
+    (repo / "src/pkg/a.py").write_text("x = 1\n", encoding="utf-8")
+    assert main(["check", str(repo), "--baseline", str(bpath), "--update-baseline"]) == 0
+    out_upd = capsys.readouterr().out
+    assert "updated baseline" in out_upd
+    assert "--update-baseline' to shrink" not in out_upd
+
+    # --collapse 1 on pyproject keeps 'pyproject.toml' intact (does not split on '.')
+    assert (
+        main(
+            [
+                "graph",
+                str(repo),
+                "--source",
+                "pyproject",
+                "--collapse",
+                "1",
+                "--include-isolated",
+            ]
+        )
+        == 0
+    )
+    assert '"pyproject.toml"' in capsys.readouterr().out
+
+    # Invalid UTF-8 plumb.toml -> exit 2 config error
+    bad_utf8 = tmp_path / "bad_utf8.toml"
+    bad_utf8.write_bytes(b"\xff\xfe[plumb]\n")
+    assert main(["check", str(repo), "--config", str(bad_utf8)]) == 2
+    assert "config error" in capsys.readouterr().err
+
+    # Non-sequence plugin export (int / str / dict) -> exit 2 config error
+    for idx, expr in enumerate(["RULES = 123", 'RULES = "bad"', "EXTRACTORS = {}"]):
+        pfile = repo / f"bad_plug_{idx}.py"
+        pfile.write_text(f"{expr}\n", encoding="utf-8")
+        cfile = tmp_path / f"plug_cfg_{idx}.toml"
+        cfile.write_text(f'[plumb]\nplugins = ["{pfile.name}"]\n', encoding="utf-8")
+        assert main(["check", str(repo), "--config", str(cfile)]) == 2
+        assert "config error" in capsys.readouterr().err

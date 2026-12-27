@@ -198,6 +198,8 @@ def make_value_parity_rule(
             diags.append(Diagnostic(code, path, msg, subject=f"parity:{valid_label}:{path}"))
 
         for src in parsed:
+            if not store.inventory.is_checked_out(src.path):
+                continue
             if (entry := store.inventory.get(src.path)) is None:
                 if not src.optional:
                     err(src.path, f"parity source missing for {valid_label!r}: {src.path}")
@@ -219,7 +221,10 @@ def make_value_parity_rule(
         return diags
 
     desc = f"Enforce value parity for {valid_label!r} across configured files."
-    return make_rule(id, code, desc, tuple(sorted(reqs)), check, kw, scope="repo")
+    fscope = FileScope(include_globs=tuple(s.path for s in parsed))
+    return make_rule(
+        id, code, desc, tuple(sorted(reqs)), check, kw, scope="repo", file_scope=fscope
+    )
 
 
 RULE_FACTORIES = {

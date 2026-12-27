@@ -57,6 +57,9 @@ def make_config_glob_coverage_rule(
         def fail(path: str, msg: str, sub: str) -> Diagnostic:
             return Diagnostic(code, path, msg, subject=sub)
 
+        targets = store.iter_files(scope)
+        if not targets:
+            return []
         if store.inventory.get(norm_cfg) is None:
             return [
                 fail(norm_cfg, f"config file not found: {norm_cfg}", f"missing_config:{norm_cfg}")
@@ -86,7 +89,7 @@ def make_config_glob_coverage_rule(
                 exc = _globs(raw_exc) or ()
         matched: set[str] = set()
         diags: list[Diagnostic] = []
-        for entry in store.iter_files(scope):
+        for entry in targets:
             hits = [p for p in inc if _matches(entry.rel_path, p)]
             matched.update(hits)
             if not hits or any(_matches(entry.rel_path, p) for p in exc):

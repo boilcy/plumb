@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import sys
 from typing import Any
@@ -54,6 +54,51 @@ def _match_root(rel: str, roots: tuple[str, ...]) -> tuple[str, str] | None:
     return None
 
 
+def _expand_disk_dirs(
+    root: Path, patterns: Sequence[str], extra_dirs: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """Expand static and glob directory patterns safely under repo root (used for partial scans)."""
+    found: list[str] = [normalize_rel_path(d) for d in extra_dirs]
+    for raw in patterns:
+        norm = normalize_rel_path(raw)
+        if not norm:
+            found.append("")
+        elif not has_glob_meta(norm):
+            found.append(norm)
+        else:
+            for path in sorted(root.glob(norm)):
+                try:
+                    if (
+                        path.is_dir()
+                        and not path.is_symlink()
+                        and path.resolve().is_relative_to(root)
+                    ):
+                        found.append(normalize_rel_path(path.relative_to(root).as_posix()))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+    return tuple(dict.fromkeys(found))
+
+
+def _disk_python_module_exists(root: Path, mod_name: str, src_dirs: Sequence[str]) -> bool:
+    """Safely check on disk whether dotted mod_name exists as a .py or package under src_dirs."""
+    parts = mod_name.split(".")
+    if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return False
+    for sdir in src_dirs:
+        base = root / sdir if sdir else root
+        candidates = (
+            base.joinpath(*parts[:-1], f"{parts[-1]}.py"),
+            base.joinpath(*parts, "__init__.py"),
+        )
+        for cand in candidates:
+            try:
+                if cand.is_file() and cand.resolve().is_relative_to(root):
+                    return True
+            except (OSError, RuntimeError):
+                continue
+    return False
+
+
 def _parse_py(raw: Mapping[str, Any], scope: FileScope | None) -> PythonGraphParams:
     require_mapping(
         raw,
@@ -84,6 +129,23 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
         recs.append((mod, root_dir, fact))
 
     nodes, stdlib, edges = frozenset(node_files), sys.stdlib_module_names, []
+    inv = store.inventory
+    disk_src_dirs = (
+        _expand_disk_dirs(inv.root, params.src_roots, [r for _, r, _ in recs])
+        if inv.partial
+        else ()
+    )
+    disk_cache: dict[str, bool] = {}
+
+    def is_known_module(target: str) -> bool:
+        if target in nodes:
+            return True
+        if not inv.partial:
+            return False
+        if target not in disk_cache:
+            disk_cache[target] = _disk_python_module_exists(inv.root, target, disk_src_dirs)
+        return disk_cache[target]
+
     for mod, root_dir, fact in recs:
         for imp in fact.imports:
             if (imp.in_type_checking and not params.include_type_checking) or (
@@ -110,26 +172,34 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
 
             if not imp.names:
                 if base is not None:
-                    emit(base, base in nodes)
+                    emit(base, is_known_module(base))
                 continue
-            rem = [x for x in members if x not in nodes]
+            rem = [x for x in members if not is_known_module(x)]
             for x in members:
-                if x in nodes:
+                if is_known_module(x):
                     emit(x, True)
             if base is not None and (rem or "*" in imp.names):
-                emit(base, base in nodes, ",".join(rem))
+                emit(base, is_known_module(base), ",".join(rem))
             elif base is None:
                 for x in rem:
                     emit(x, False)
-        any_attrs = {
-            "internal": False,
-            "stdlib": True,
-            "eager": True,
-            "in_type_checking": False,
-            "symbols": "typing.Any",
-        }
-        for ln, col in fact.typing_any_refs:
-            edges.append(Edge(mod, "typing.Any", "symbol_ref", fact.rel_path, ln, col, any_attrs))
+
+        for ref in fact.typing_any_refs:
+            if (ref.in_type_checking and not params.include_type_checking) or (
+                params.eager_only and not ref.eager
+            ):
+                continue
+            target = f"{ref.module}.Any"
+            any_attrs: dict[str, str | bool] = {
+                "internal": False,
+                "stdlib": ref.module in stdlib,
+                "eager": ref.eager,
+                "in_type_checking": ref.in_type_checking,
+                "symbols": target,
+            }
+            edges.append(
+                Edge(mod, target, "symbol_ref", fact.rel_path, ref.line, ref.col, any_attrs)
+            )
     return RelationGraph(
         "python", nodes, {k: tuple(sorted(v)) for k, v in node_files.items()}, tuple(edges)
     )
@@ -161,14 +231,20 @@ def _parse_cpp(raw: Mapping[str, Any], scope: FileScope | None) -> CppGraphParam
 
 
 def _build_cpp(store: FactReader, params: CppGraphParams) -> RelationGraph:
-    entries, sdirs = store.facts(CPP_MODULE, params.scope), sorted(store.inventory.dirs)
-    roots_list: list[str] = []
-    for raw_root in params.include_roots:
-        nr = normalize_rel_path(raw_root)
-        roots_list.extend(
-            [d for d in sdirs if match_posix_glob(d, nr)] if has_glob_meta(nr) else [nr]
-        )
-    roots, allowed = tuple(dict.fromkeys(roots_list)), set(params.include_kinds)
+    entries = store.facts(CPP_MODULE, params.scope)
+    inv = store.inventory
+    if inv.partial:
+        roots = _expand_disk_dirs(inv.root, params.include_roots)
+    else:
+        sdirs = sorted(inv.dirs)
+        roots_list: list[str] = []
+        for raw_root in params.include_roots:
+            nr = normalize_rel_path(raw_root)
+            roots_list.extend(
+                [d for d in sdirs if match_posix_glob(d, nr)] if has_glob_meta(nr) else [nr]
+            )
+        roots = tuple(dict.fromkeys(roots_list))
+    allowed = set(params.include_kinds)
     nodes, edges = frozenset(e.rel_path for e, _ in entries), []
     for entry, fact in entries:
         rel_path = entry.rel_path
@@ -176,15 +252,14 @@ def _build_cpp(store: FactReader, params: CppGraphParams) -> RelationGraph:
             inc_kind = "macro" if inc.is_macro else ("system" if inc.is_system else "local")
             if inc_kind not in allowed:
                 continue
-            dst, ok = (
+            dst, resolved_in_repo = (
                 (f"<macro:{inc.header}>", False)
                 if inc.is_macro
-                else resolve_cpp_include(
-                    inc.header, rel_path, inc.is_system, roots, store.inventory
-                )
+                else resolve_cpp_include(inc.header, rel_path, inc.is_system, roots, inv)
             )
+            is_internal = resolved_in_repo if inv.partial else (dst in nodes)
             attrs: dict[str, str | bool] = {
-                "internal": ok,
+                "internal": is_internal,
                 "raw": inc.header,
                 "is_system": inc.is_system,
                 "is_macro": inc.is_macro,
