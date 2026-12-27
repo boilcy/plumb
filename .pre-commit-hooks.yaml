@@ -1,0 +1,11 @@
+- id: plumb-check
+  name: plumb check (changed files)
+  entry: plumb check --files
+  language: python
+  pass_filenames: true
+- id: plumb-check-repo
+  name: plumb check (full repo)
+  entry: plumb check
+  language: python
+  pass_filenames: false
+  always_run: true

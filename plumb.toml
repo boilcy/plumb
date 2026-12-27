@@ -1,15 +1,17 @@
 [plumb]
 strict_suppressions = true
+empty_rule_behavior = "error"
 
 [[rules]]
 id = "plumb.stdlib_only"
 code = "PLUMB001"
-type = "python.forbid_imports"
+type = "graph.forbid"
+source = "python"
 description = "plumb core must stay zero-dependency Python stdlib (optional extras are lazy)"
 under = "src/plumb"
-src_root = "src"
-allow_only_stdlib = true
-allowed_prefixes = ["plumb"]
+src_roots = ["src"]
+allow_only = ["plumb"]
+allow_stdlib = true
 eager_only = true
 rationale = "plumb ships as a zero-dependency py3-none-any wheel; optional backends must import lazily."
 fix_hint = "Keep top-level imports in src/plumb stdlib-only and load optional backends inside helper functions."
@@ -17,107 +19,65 @@ fix_hint = "Keep top-level imports in src/plumb stdlib-only and load optional ba
 [[rules]]
 id = "plumb.acyclic"
 code = "PLUMB002"
-type = "python.forbid_import_cycles"
-description = "plumb internal module graph must stay acyclic"
-src_root = "src"
+type = "graph.acyclic"
+source = "python"
+description = "plumb internal module graph must stay strictly acyclic (including TYPE_CHECKING)"
+src_roots = ["src"]
 package_prefix = "plumb"
-fix_hint = "Break the cycle by extracting shared types or helpers into a lower layer (e.g. plumb.core) so imports stay strictly acyclic."
-
-# Shearing layers permit imports into lower layers (L4 -> L3 -> L2.5 -> L2 -> L1 -> L0).
+include_type_checking = true
+fix_hint = "Break the cycle by extracting shared types or protocols into a lower layer (e.g. plumb.core.model)."
 
 [[rules]]
-id = "plumb.layer_l0_version"
+id = "plumb.shearing_layers"
 code = "PLUMB003"
-type = "python.forbid_imports"
-description = "L0 Site (_version.py) must not import any plumb package"
-under = "src/plumb"
-src_root = "src"
-include_globs = ["src/plumb/_version.py"]
-forbidden_prefixes = ["plumb"]
-fix_hint = "Keep src/plumb/_version.py self-contained with only literals/stdlib and zero plumb.* imports."
+type = "graph.layers"
+source = "python"
+description = "Enforce downward 4-layer Shearing Stack (app -> rules -> facts -> core -> _version) plus auxiliary firewalls"
+src_roots = ["src"]
+package_prefix = "plumb"
+include_type_checking = true
+closed = true
+allow_stdlib = true
+exhaustive = true
+layers = [
+    { name = "__init__", match = ["=plumb"], may_depend_on = ["_version"] },
+    { name = "__main__", match = ["=plumb.__main__"], may_depend_on = ["app"] },
+    { name = "testing", match = ["=plumb.testing"], may_depend_on = ["core"] },
+    { name = "app", match = ["plumb.app"] },
+    { name = "rules", match = ["plumb.rules"] },
+    { name = "facts", match = ["plumb.facts"], allow_external = ["yaml", "tree_sitter", "tree_sitter_cpp"] },
+    { name = "core", match = ["plumb.core"] },
+    { name = "_version", match = ["=plumb._version"] },
+]
+fix_hint = "Keep dependencies flowing downward (app -> rules -> facts -> core -> _version) and keep __init__, __main__, and testing within their firewall allowlists."
 
 [[rules]]
-id = "plumb.layer_l1_core"
+id = "plumb.version_parity"
 code = "PLUMB004"
-type = "python.forbid_imports"
-description = "L1 Structure (core/) must not depend on extractors, derived, rules, app, or testing"
-under = "src/plumb/core"
-src_root = "src"
-forbidden_prefixes = [
-    "plumb.extractors",
-    "plumb.derived",
-    "plumb.rules",
-    "plumb.app",
-    "plumb.testing",
+type = "integrity.value_parity"
+description = "Keep pyproject.toml project.version in sync with src/plumb/_version.py"
+label = "package_version"
+sources = [
+    { path = "pyproject.toml", format = "toml", key = "project.version" },
+    { path = "src/plumb/_version.py", format = "python_assign", name = "__version__" },
 ]
-fix_hint = "Move logic that needs extractors, derived predicates, rules, or CLI wiring up to its own layer, or define a Protocol/dataclass in plumb.core."
-
-[[rules]]
-id = "plumb.layer_l2_extractors"
-code = "PLUMB005"
-type = "python.forbid_imports"
-description = "L2 Services (extractors/) must not depend on derived, rules, app, or testing"
-under = "src/plumb/extractors"
-src_root = "src"
-forbidden_prefixes = [
-    "plumb.derived",
-    "plumb.rules",
-    "plumb.app",
-    "plumb.testing",
-]
-fix_hint = "Keep extractors limited to raw fact emission using plumb.core; move graph aggregation to plumb.derived or checks to plumb.rules."
-
-[[rules]]
-id = "plumb.layer_l2_5_derived"
-code = "PLUMB006"
-type = "python.forbid_imports"
-description = "L2.5 Concepts (derived/) must not depend on rules, app, or testing"
-under = "src/plumb/derived"
-src_root = "src"
-forbidden_prefixes = [
-    "plumb.rules",
-    "plumb.app",
-    "plumb.testing",
-]
-fix_hint = "Keep derived predicates limited to plumb.core and plumb.extractors facts; move violation checks to plumb.rules or wiring to plumb.app."
-
-[[rules]]
-id = "plumb.layer_l3_rules"
-code = "PLUMB007"
-type = "python.forbid_imports"
-description = "L3 Space Plan (rules/) must not depend on app or testing"
-under = "src/plumb/rules"
-src_root = "src"
-forbidden_prefixes = [
-    "plumb.app",
-    "plumb.testing",
-]
-fix_hint = "Depend only on plumb.core, plumb.extractors, and plumb.derived; move CLI/config/reporter wiring to plumb.app and test helpers to plumb.testing."
-
-[[rules]]
-id = "plumb.layer_testing"
-code = "PLUMB008"
-type = "python.forbid_imports"
-description = "testing.py helper must depend only on L1 core"
-under = "src/plumb"
-src_root = "src"
-include_globs = ["src/plumb/testing.py"]
-forbidden_prefixes = [
-    "plumb.extractors",
-    "plumb.derived",
-    "plumb.rules",
-    "plumb.app",
-]
-fix_hint = "Keep src/plumb/testing.py dependent only on plumb.core; pass engine/rule callables in from tests or plumb.app instead of importing higher layers."
+fix_hint = "Update both pyproject.toml [project].version and src/plumb/_version.py __version__ together."
 
 [[rules]]
 id = "plumb.docs_links"
 code = "DOC001"
 type = "docs.broken_links"
-fix_hint = "Update or remove the broken relative Markdown link to point to an existing file in this repository."
+check_line_ranges = true
+fix_hint = "Update or remove the broken relative Markdown link or out-of-bounds #L line range."
 
 [[rules]]
 id = "plumb.docs_just"
 code = "DOC002"
 type = "docs.unknown_just_recipes"
 fix_hint = "Replace the unknown 'just <recipe>' reference with a recipe defined in justfile (run 'just --list')."
+
+[[rules]]
+id = "plumb.docs_mermaid"
+code = "DOC003"
+type = "docs.mermaid_syntax"
+fix_hint = "Fix the Mermaid diagram header, block nesting, quotes, or brackets."

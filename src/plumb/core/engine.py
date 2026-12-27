@@ -1,439 +1,450 @@
-"""Pass-dependency DAG scheduler, memoized FactStore, and rule decorators."""
+"""Memoized FactStore with Query Read-Set tracking, PlumbEngine DAG runner, and governance."""
 
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-import hashlib
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from types import MappingProxyType
+from typing import Any, TypeVar, overload
 
-from plumb.core.scanner import scan_repo
-from plumb.core.types import (
-    Derived,
+from plumb.core.baseline import apply_baseline
+from plumb.core.glob import PlumbConfigError, normalize_rel_path
+from plumb.core.graph import GraphSource, find_cycles
+from plumb.core.model import (
     Diagnostic,
+    EmptyBehavior,
     Extractor,
+    FactReader,
     FileEntry,
+    FileScope,
     Inventory,
-    PlumbConfigError,
+    Query,
     Rule,
     RuleStats,
     RunResult,
+    Severity,
     Suppression,
+    ViolationBaseline,
 )
-
-if TYPE_CHECKING:
-    from plumb.core.baseline import BaselineEntry, ViolationBaseline
+from plumb.core.scanner import ScanOptions, scan_files, scan_repo
 
 T = TypeVar("T")
-
+P = TypeVar("P", bound=Hashable)
 UNUSED_SUPPRESSION_CODE = "PLUMB900"
 DEAD_RULE_CODE = "PLUMB901"
+STALE_CONFIG_CODE = "PLUMB902"
+
+
+@dataclass(frozen=True, slots=True)
+class RunOptions:
+    only_codes: tuple[str, ...] | None = None
+    only_ids: tuple[str, ...] | None = None
+    suppressions: tuple[Suppression, ...] = ()
+    strict_suppressions: bool = True
+    baseline: ViolationBaseline | None = None
+    strict_baseline: bool = False
+    empty_rule_behavior: EmptyBehavior = "error"
+    scan: ScanOptions = ScanOptions()
+    files: tuple[Path | str, ...] | None = None
+    no_exclude: bool = False
 
 
 class FactStore:
-    """Single owner of memoized per-file facts and derived predicates for one run."""
+    """Memoized per-file fact and parameterized Query store with Read-Set & exclude tracking."""
 
     def __init__(
         self,
         inventory: Inventory,
         extractors: Mapping[str, Extractor[Any]],
-        derived_map: Mapping[str, Derived[Any]],
+        queries: Mapping[str, Query[Any, Any]],
     ) -> None:
-        self.inventory = inventory
-        self._extractors = dict(extractors)
-        self._derived = dict(derived_map)
+        self._inventory = inventory
+        self._extractors, self._queries = dict(extractors), dict(queries)
         self._fact_cache: dict[tuple[str, str], Any] = {}
-        self._derived_cache: dict[str, Any] = {}
-        self._derived_inspected: dict[str, frozenset[str]] = {}
-        self._derived_frames: list[set[str]] = []
-        self._resolving_derived: list[str] = []
-        self._inspected_files: set[str] = set()
+        self._query_cache: dict[
+            tuple[str, Hashable], tuple[Any, frozenset[str], frozenset[str]]
+        ] = {}
+        self._read_stack: list[set[str]] = []
+        self._exc_stack: list[set[str]] = []
+        self._resolving: list[tuple[str, Hashable]] = []
 
-    def _track_inspected(self, rel_path: str) -> None:
-        self._inspected_files.add(rel_path)
-        if self._derived_frames:
-            self._derived_frames[-1].add(rel_path)
+    @property
+    def inventory(self) -> Inventory:
+        return self._inventory
 
-    def _track_inspected_many(self, rel_paths: Iterable[str]) -> None:
-        paths = tuple(rel_paths)
-        if not paths:
-            return
-        self._inspected_files.update(paths)
-        if self._derived_frames:
-            self._derived_frames[-1].update(paths)
+    def begin_rule(self) -> None:
+        self._read_stack.append(set())
+        self._exc_stack.append(set())
 
-    def reset_inspected_files(self) -> None:
-        """Reset per-rule inspected file tracking before executing a rule."""
-        self._inspected_files = set()
+    def end_rule(self) -> tuple[frozenset[str], frozenset[str]]:
+        return frozenset(self._read_stack.pop()), frozenset(self._exc_stack.pop())
 
     def record_inspected(self, rel_path: str) -> None:
-        """Record that the active rule inspected rel_path."""
-        self._track_inspected(rel_path.strip("/"))
-
-    def inspected_file_count(self) -> int:
-        """Return count of distinct files inspected by the active rule."""
-        return len(self._inspected_files)
+        if self._read_stack and (norm := normalize_rel_path(rel_path)):
+            self._read_stack[-1].add(norm)
 
     def iter_files(
-        self,
-        *,
-        suffixes: tuple[str, ...] = (),
-        include_globs: tuple[str, ...] = (),
-        exclude_globs: tuple[str, ...] = (),
-        under: str | None = None,
+        self, scope: FileScope | None = None, *, suffixes: tuple[str, ...] = ()
     ) -> list[FileEntry]:
-        """Iterate inventory files while recording them for rule coverage auditing."""
-        entries = self.inventory.iter_files(
-            suffixes=suffixes,
-            include_globs=include_globs,
-            exclude_globs=exclude_globs,
-            under=under,
-        )
-        self._track_inspected_many(entry.rel_path for entry in entries)
+        hits: set[str] = set()
+        entries = self._inventory.iter_files(scope, suffixes=suffixes, exclude_hits=hits)
+        if self._read_stack:
+            self._read_stack[-1].update(e.rel_path for e in entries)
+        if self._exc_stack and hits:
+            self._exc_stack[-1].update(hits)
         return entries
 
-    def fact(self, extractor_id: str, rel_path: str) -> Any:
-        norm = rel_path.strip("/")
-        self._track_inspected(norm)
-        key = (extractor_id, norm)
-        if key in self._fact_cache:
-            return self._fact_cache[key]
-        ext = self._extractors.get(extractor_id)
-        if ext is None:
-            raise PlumbConfigError(f"Unknown extractor {extractor_id!r}")
-        entry = self.inventory.get(norm)
-        if entry is None:
-            raise FileNotFoundError(f"File {norm!r} not found in inventory")
-        value = ext.fn(entry, self.inventory)
-        self._fact_cache[key] = value
-        return value
+    def _ext(self, ext: Extractor[Any] | str) -> Extractor[Any]:
+        obj = (
+            self._extractors.get(ext.id, ext)
+            if isinstance(ext, Extractor)
+            else self._extractors.get(ext)
+        )
+        if obj is None:
+            raise PlumbConfigError(f"Unknown extractor {ext!r}")
+        return obj
+
+    @overload
+    def fact(self, ext: Extractor[T], rel_path: str) -> T: ...
+    @overload
+    def fact(self, ext: str, rel_path: str) -> Any: ...
+
+    def fact(self, ext: Extractor[Any] | str, rel_path: str) -> Any:
+        ext_obj, norm = self._ext(ext), normalize_rel_path(rel_path)
+        self.record_inspected(norm)
+        key = (ext_obj.id, norm)
+        if key not in self._fact_cache:
+            if (entry := self._inventory.get(norm)) is None:
+                raise FileNotFoundError(f"File {norm!r} not found in inventory")
+            self._fact_cache[key] = ext_obj.fn(entry, self._inventory)
+        return self._fact_cache[key]
+
+    @overload
+    def facts(
+        self, ext: Extractor[T], scope: FileScope | None = None, *, suffixes: tuple[str, ...] = ()
+    ) -> list[tuple[FileEntry, T]]: ...
+    @overload
+    def facts(
+        self, ext: str, scope: FileScope | None = None, *, suffixes: tuple[str, ...] = ()
+    ) -> list[tuple[FileEntry, Any]]: ...
 
     def facts(
         self,
-        extractor_id: str,
+        ext: Extractor[Any] | str,
+        scope: FileScope | None = None,
         *,
         suffixes: tuple[str, ...] = (),
-        include_globs: tuple[str, ...] = (),
-        exclude_globs: tuple[str, ...] = (),
-        under: str | None = None,
     ) -> list[tuple[FileEntry, Any]]:
-        ext = self._extractors.get(extractor_id)
-        if ext is None:
-            raise PlumbConfigError(f"Unknown extractor {extractor_id!r}")
-        effective_suffixes = suffixes or ext.suffixes
-        entries = self.inventory.iter_files(
-            suffixes=effective_suffixes,
-            include_globs=include_globs,
-            exclude_globs=exclude_globs,
-            under=under,
-        )
-        return [(entry, self.fact(extractor_id, entry.rel_path)) for entry in entries]
+        ext_obj = self._ext(ext)
+        return [
+            (e, self.fact(ext_obj, e.rel_path))
+            for e in self.iter_files(scope, suffixes=suffixes or ext_obj.suffixes)
+        ]
 
-    def derived(self, derived_id: str) -> Any:
-        if derived_id in self._derived_cache:
-            self._track_inspected_many(self._derived_inspected.get(derived_id, ()))
-            return self._derived_cache[derived_id]
-        desc = self._derived.get(derived_id)
-        if desc is None:
-            raise PlumbConfigError(f"Unknown derived predicate {derived_id!r}")
-        if derived_id in self._resolving_derived:
-            cycle = " -> ".join([*self._resolving_derived, derived_id])
-            raise PlumbConfigError(f"Cyclic derived dependency: {cycle}")
-        self._resolving_derived.append(derived_id)
-        frame: set[str] = set()
-        self._derived_frames.append(frame)
+    @overload
+    def query(self, q: Query[P, T], params: P) -> T: ...
+    @overload
+    def query(self, q: str, params: Hashable) -> Any: ...
+
+    def query(self, q: Query[Any, Any] | str, params: Hashable) -> Any:
+        q_obj = self._queries.get(q.id, q) if isinstance(q, Query) else self._queries.get(q)
+        if q_obj is None:
+            raise PlumbConfigError(f"Unknown query {q!r}")
+        key = (q_obj.id, params)
+        if key in self._query_cache:
+            val, read_set, exc_hits = self._query_cache[key]
+            if self._read_stack:
+                self._read_stack[-1].update(read_set)
+            if self._exc_stack:
+                self._exc_stack[-1].update(exc_hits)
+            return val
+        if key in self._resolving:
+            cyc = " -> ".join(k[0] for k in (*self._resolving, key))
+            raise PlumbConfigError(f"Cyclic query dependency: {cyc}")
+        self._resolving.append(key)
+        reads, hits = set(), set()
+        self._read_stack.append(reads)
+        self._exc_stack.append(hits)
         try:
-            value = desc.fn(self)
+            val = q_obj.fn(self, params)
         finally:
-            self._derived_frames.pop()
-            self._resolving_derived.pop()
-            if self._derived_frames:
-                self._derived_frames[-1].update(frame)
-        self._derived_inspected[derived_id] = frozenset(frame)
-        self._derived_cache[derived_id] = value
-        return value
+            self._read_stack.pop()
+            self._exc_stack.pop()
+            self._resolving.pop()
+            if self._read_stack:
+                self._read_stack[-1].update(reads)
+            if self._exc_stack:
+                self._exc_stack[-1].update(hits)
+        self._query_cache[key] = (val, frozenset(reads), frozenset(hits))
+        return val
 
-    def fingerprint(self, extractor_id: str, rel_path: str) -> str:
-        """Compute stable content + extractor version digest (reserved for incremental cache)."""
-        ext = self._extractors.get(extractor_id)
-        if ext is None:
-            raise PlumbConfigError(f"Unknown extractor {extractor_id!r}")
-        entry = self.inventory.get(rel_path)
-        if entry is None:
-            raise FileNotFoundError(f"File {rel_path!r} not found in inventory")
-        h = hashlib.sha256()
-        h.update(extractor_id.encode("utf-8"))
-        h.update(b"\0")
-        h.update(ext.version.encode("utf-8"))
-        h.update(b"\0")
-        h.update(entry.sha256().encode("ascii"))
-        return h.hexdigest()
+
+def _skey(d: Diagnostic) -> tuple[str, int, int, str, str, str]:
+    return (d.path, d.line or 0, d.column or 0, d.code, d.subject, d.message)
 
 
 class PlumbEngine:
-    """Registry and pass-dependency DAG runner for extractors, derived predicates, and rules."""
+    """Owns extractor/query/graph-source/rule-factory/rule registries and runs checks."""
 
     def __init__(self) -> None:
         self._extractors: dict[str, Extractor[Any]] = {}
-        self._derived: dict[str, Derived[Any]] = {}
+        self._queries: dict[str, Query[Any, Any]] = {}
+        self._graph_sources: dict[str, GraphSource] = {}
+        self._rule_factories: dict[str, Callable[..., Rule]] = {}
         self._rules: dict[str, Rule] = {}
 
     @property
     def extractors(self) -> Mapping[str, Extractor[Any]]:
-        return dict(self._extractors)
+        return MappingProxyType(self._extractors)
 
     @property
-    def derived_predicates(self) -> Mapping[str, Derived[Any]]:
-        return dict(self._derived)
+    def queries(self) -> Mapping[str, Query[Any, Any]]:
+        return MappingProxyType(self._queries)
+
+    @property
+    def graph_sources(self) -> Mapping[str, GraphSource]:
+        return MappingProxyType(self._graph_sources)
+
+    @property
+    def rule_factories(self) -> Mapping[str, Callable[..., Rule]]:
+        return MappingProxyType(self._rule_factories)
 
     @property
     def rules(self) -> Mapping[str, Rule]:
-        return dict(self._rules)
+        return MappingProxyType(self._rules)
+
+    def _put(self, reg: dict[str, Any], key: str, val: Any, label: str) -> None:
+        if key in reg:
+            raise PlumbConfigError(f"Duplicate {label} {key!r}")
+        reg[key] = val
 
     def register_extractor(self, ext: Extractor[Any]) -> None:
-        self._extractors[ext.id] = ext
+        self._put(self._extractors, ext.id, ext, "extractor id")
 
-    def register_derived(self, pred: Derived[Any]) -> None:
-        self._derived[pred.id] = pred
+    def register_query(self, q: Query[Any, Any]) -> None:
+        self._put(self._queries, q.id, q, "query id")
+
+    def register_graph_source(self, source: GraphSource) -> None:
+        self._put(self._graph_sources, source.name, source, "graph source")
+        self._queries.setdefault(source.query.id, source.query)
+
+    def register_rule_factory(self, rule_type: str, factory: Callable[..., Rule]) -> None:
+        self._put(self._rule_factories, rule_type, factory, "rule factory")
 
     def register_rule(self, rule: Rule) -> None:
-        if rule.id in self._rules:
-            raise PlumbConfigError(f"Duplicate rule id {rule.id!r}")
-        self._rules[rule.id] = rule
+        self._put(self._rules, rule.id, rule, "rule id")
 
-    def _validate_dependencies(self, active_rules: Sequence[Rule]) -> None:
-        known = set(self._extractors) | set(self._derived)
-
-        # Verify all referenced requirements exist.
-        for pred in self._derived.values():
-            for req in pred.requires:
+    def _validate_deps(self, active: Sequence[Rule]) -> None:
+        known = set(self._extractors) | set(self._queries)
+        adj = {q.id: [r for r in q.requires if r in self._queries] for q in self._queries.values()}
+        for q in self._queries.values():
+            for req in q.requires:
                 if req not in known:
-                    raise PlumbConfigError(
-                        f"Derived predicate {pred.id!r} requires unknown dependency {req!r}"
-                    )
-        for rule in active_rules:
-            for req in rule.requires:
+                    raise PlumbConfigError(f"Query {q.id!r} requires unknown dependency {req!r}")
+        if cycles := find_cycles(adj, max_cycles=1):
+            raise PlumbConfigError(f"Cyclic query dependency: {' -> '.join(cycles[0])}")
+        for r in active:
+            for req in r.requires:
                 if req not in known:
-                    raise PlumbConfigError(
-                        f"Rule {rule.id!r} ({rule.code}) requires unknown dependency {req!r}"
-                    )
+                    raise PlumbConfigError(f"Rule {r.id!r} ({r.code}) requires unknown {req!r}")
 
-        # Detect cycles in Derived DAG.
-        state: dict[str, int] = {}
-        stack: list[str] = []
-
-        def visit(node: str) -> None:
-            state[node] = 1
-            stack.append(node)
-            pred = self._derived[node]
-            for req in pred.requires:
-                if req not in self._derived:
-                    continue
-                st = state.get(req, 0)
-                if st == 0:
-                    visit(req)
-                elif st == 1:
-                    cyc = " -> ".join([*stack[stack.index(req) :], req])
-                    raise PlumbConfigError(f"Cyclic derived dependency: {cyc}")
-            stack.pop()
-            state[node] = 2
-
-        for pred_id in sorted(self._derived):
-            if state.get(pred_id, 0) == 0:
-                visit(pred_id)
-
-    def run(
-        self,
-        repo_root: Path,
-        *,
-        inventory: Inventory | None = None,
-        only_codes: Iterable[str] | None = None,
-        only_ids: Iterable[str] | None = None,
-        suppressions: Sequence[Suppression] = (),
-        strict_suppressions: bool = False,
-        baseline: ViolationBaseline | None = None,
-        audit_rules: bool = False,
-        exclude_dirs: Iterable[str] | None = None,
-        extra_exclude_dirs: Iterable[str] = (),
-        detect_sparse: bool = False,
-    ) -> RunResult:
-        inv = (
-            inventory
-            if inventory is not None
-            else scan_repo(
-                repo_root,
-                exclude_dirs=exclude_dirs,
-                extra_exclude_dirs=extra_exclude_dirs,
-                detect_sparse=detect_sparse,
-            )
-        )
-
-        code_filter = set(only_codes) if only_codes is not None else None
-        id_filter = set(only_ids) if only_ids is not None else None
-
-        active_rules: list[Rule] = []
-        for rule in self._rules.values():
-            if code_filter is not None and rule.code not in code_filter:
-                continue
-            if id_filter is not None and rule.id not in id_filter:
-                continue
-            active_rules.append(rule)
-
-        self._validate_dependencies(active_rules)
-
-        store = FactStore(inv, self._extractors, self._derived)
-        raw_diags: list[Diagnostic] = []
-        rule_stats: list[RuleStats] = []
-        for rule in active_rules:
-            store.reset_inspected_files()
+    def _exec_rules(
+        self, inv: Inventory, active: Sequence[Rule], opts: RunOptions
+    ) -> tuple[list[Diagnostic], list[RuleStats]]:
+        store, raw, stats = FactStore(inv, self._extractors, self._queries), [], []
+        for rule in active:
+            store.begin_rule()
             try:
                 emitted = list(rule.fn(store))
             except PlumbConfigError:
                 raise
             except Exception as exc:
                 raise PlumbConfigError(f"Rule {rule.id!r} ({rule.code}) failed: {exc}") from exc
-            rule_stats.append(
-                RuleStats(
-                    rule_id=rule.id,
-                    code=rule.code,
-                    files_inspected=store.inspected_file_count(),
-                    diagnostics_emitted=len(emitted),
-                )
-            )
+            finally:
+                inspected, exc_hits = store.end_rule()
+            fsc = rule.file_scope
+            stale: list[str] = []
+            if not inv.partial and fsc and fsc.exclude_globs and inspected:
+                for p in fsc.exclude_globs:
+                    if p not in exc_hits and inv.scope_intersects_sparse(
+                        FileScope(include_globs=(p,))
+                    ):
+                        stale.append(p)
+            stats.append(RuleStats(rule.id, rule.code, len(inspected), len(emitted), tuple(stale)))
             for d in emitted:
-                raw_diags.append(
-                    Diagnostic(
-                        code=d.code or rule.code,
-                        path=d.path,
-                        message=d.message,
-                        line=d.line,
-                        column=d.column,
-                        severity=d.severity,
+                dc = d.code or rule.code
+                if dc == DEAD_RULE_CODE:
+                    if inv.partial or opts.empty_rule_behavior == "allow":
+                        continue
+                    ds: Severity = "error" if opts.empty_rule_behavior == "error" else "warning"
+                else:
+                    ds = rule.severity if d.severity == "error" else d.severity
+                raw.append(
+                    replace(
+                        d,
+                        code=dc,
+                        severity=ds,
                         rule_id=d.rule_id or rule.id,
                         rationale=d.rationale or rule.rationale,
                         fix_hint=d.fix_hint or rule.fix_hint,
                     )
                 )
+        return raw, stats
 
-        is_filtered = code_filter is not None or id_filter is not None
-        all_counts = Counter(rule.code for rule in self._rules.values())
-        active_counts = Counter(rule.code for rule in active_rules)
-        fully_covered_codes = frozenset(
-            code for code, count in active_counts.items() if count == all_counts[code]
+    def run(
+        self,
+        repo_root: Path,
+        options: RunOptions = RunOptions(),
+        *,
+        inventory: Inventory | None = None,
+    ) -> RunResult:
+        if options.empty_rule_behavior not in ("error", "warn", "allow"):
+            raise PlumbConfigError(f"Invalid empty_rule_behavior: {options.empty_rule_behavior!r}")
+        if inventory is not None:
+            inv = inventory
+        elif options.files is not None:
+            inv = scan_files(
+                repo_root, options.files, options.scan, apply_excludes=not options.no_exclude
+            )
+        else:
+            inv = scan_repo(repo_root, options.scan)
+        cf = set(options.only_codes) if options.only_codes is not None else None
+        idf = set(options.only_ids) if options.only_ids is not None else None
+        sel = [
+            r
+            for r in self._rules.values()
+            if (cf is None or r.code in cf) and (idf is None or r.id in idf)
+        ]
+        active = [r for r in sel if r.scope == "file"] if inv.partial else sel
+        skipped = tuple(r.id for r in sel if r.scope != "file") if inv.partial else ()
+        self._validate_deps(active)
+        raw, stats = self._exec_rules(inv, active, options)
+
+        is_filt = cf is not None or idf is not None
+        all_c, act_c = (
+            Counter(r.code for r in self._rules.values()),
+            Counter(r.code for r in active),
         )
-        all_rules_ran = len(active_rules) == len(self._rules)
+        covered = frozenset(c for c, n in act_c.items() if n == all_c[c])
+        all_ran = len(active) == len(self._rules)
 
-        active_diags: list[Diagnostic] = []
-        suppressed_diags: list[Diagnostic] = []
-        used_suppressions: set[int] = set()
-
-        for diag in raw_diags:
-            matched_idx: int | None = None
-            for idx, sup in enumerate(suppressions):
-                if sup.matches(diag):
-                    matched_idx = idx
-                    break
-            if matched_idx is not None:
-                used_suppressions.add(matched_idx)
-                suppressed_diags.append(diag)
+        diags, suppressed, used = [], [], set()
+        for d in raw:
+            hit = next((i for i, s in enumerate(options.suppressions) if s.matches(d)), None)
+            if hit is not None:
+                used.add(hit)
+                suppressed.append(d)
             else:
-                active_diags.append(diag)
+                diags.append(d)
 
-        unused = tuple(
-            sup
-            for idx, sup in enumerate(suppressions)
-            if idx not in used_suppressions
-            and (not is_filtered or all_rules_ran or sup.code in fully_covered_codes)
+        def add_gov(
+            code: str, path: str, msg: str, sub: str, rid: str, hint: str, sev: Severity = "error"
+        ) -> None:
+            diags.append(
+                Diagnostic(code, path, msg, severity=sev, subject=sub, rule_id=rid, fix_hint=hint)
+            )
+
+        unused = (
+            ()
+            if inv.partial
+            else tuple(
+                s
+                for i, s in enumerate(options.suppressions)
+                if i not in used and (not is_filt or all_ran or s.code in covered)
+            )
         )
-        if strict_suppressions:
-            for sup in unused:
-                active_diags.append(
-                    Diagnostic(
-                        code=UNUSED_SUPPRESSION_CODE,
-                        path=sup.path_glob,
-                        message=(
-                            f"unused suppression for {sup.code!r} "
-                            f"(reason: {sup.reason!r}); remove stale suppression"
-                        ),
-                        rule_id="plumb.unused_suppression",
-                    )
+        if options.strict_suppressions and not inv.partial:
+            for s in unused:
+                msg = f"unused suppression for {s.code!r} (reason: {s.reason!r}); remove stale suppression"
+                add_gov(
+                    UNUSED_SUPPRESSION_CODE,
+                    s.path_glob,
+                    msg,
+                    f"suppression:{s.code}:{s.path_glob}",
+                    "plumb.unused_suppression",
+                    "Remove stale [[suppressions]] entry.",
                 )
 
-        frozen_diags: tuple[Diagnostic, ...] = ()
-        resolved_entries: tuple[BaselineEntry, ...] = ()
-        if baseline is not None:
-            from plumb.core.baseline import apply_baseline
-
-            new_diags, frozen_diags, resolved_entries = apply_baseline(
-                active_diags,
-                baseline,
-                active_codes=fully_covered_codes if (is_filtered and not all_rules_ran) else None,
-            )
-            active_diags = list(new_diags)
-
-        if audit_rules:
-            for stat in rule_stats:
-                if stat.files_inspected == 0 and stat.diagnostics_emitted == 0:
-                    active_diags.append(
-                        Diagnostic(
-                            code=DEAD_RULE_CODE,
-                            path="",
-                            message=(
-                                f"rule {stat.rule_id!r} ({stat.code}) inspected 0 files and "
-                                "emitted 0 diagnostics; check scope/globs for Reflexion Absence"
-                            ),
-                            severity="warning",
-                            rule_id="plumb.dead_rule_audit",
-                        )
+        frozen, resolved = (), ()
+        if options.baseline is not None:
+            ac = frozenset() if inv.partial else (covered if is_filt and not all_ran else None)
+            new_d, frozen, resolved = apply_baseline(diags, options.baseline, active_codes=ac)
+            diags = list(new_d)
+            if options.strict_baseline and not inv.partial:
+                for e in resolved:
+                    msg = f"resolved baseline entry {e.code} ({e.fingerprint}); shrink baseline"
+                    add_gov(
+                        STALE_CONFIG_CODE,
+                        e.path,
+                        msg,
+                        f"baseline:{e.code}:{e.fingerprint}",
+                        "plumb.stale_baseline",
+                        "Run 'plumb check --baseline <file> --update-baseline'.",
                     )
 
-        def sort_key(d: Diagnostic) -> tuple[str, int, int, str, str]:
-            return (d.path, d.line or 0, d.column or 0, d.code, d.message)
-
-        active_diags.sort(key=sort_key)
-        suppressed_diags.sort(key=sort_key)
-        frozen_sorted = tuple(sorted(frozen_diags, key=sort_key))
+        if not inv.partial:
+            if options.empty_rule_behavior != "allow":
+                sev: Severity = "error" if options.empty_rule_behavior == "error" else "warning"
+                for r, st in zip(active, stats):
+                    empty = st.files_inspected == 0 and st.diagnostics_emitted == 0
+                    if (
+                        empty
+                        and not r.allow_empty
+                        and not r.negative_existence
+                        and inv.scope_intersects_sparse(r.file_scope)
+                    ):
+                        p = r.file_scope.under if r.file_scope and r.file_scope.under else ""
+                        msg = (
+                            f"rule {r.id!r} ({r.code}) inspected 0 files and emitted 0 diagnostics"
+                        )
+                        add_gov(
+                            DEAD_RULE_CODE,
+                            p,
+                            msg,
+                            f"empty_rule:{r.id}",
+                            "plumb.empty_rule",
+                            "Check rule scope or set allow_empty = true.",
+                            sev,
+                        )
+            for r, st in zip(active, stats):
+                for pat in st.stale_excludes:
+                    msg = f"stale exclude_glob {pat!r} in rule {r.id!r} ({r.code}) matched 0 files"
+                    add_gov(
+                        STALE_CONFIG_CODE,
+                        pat,
+                        msg,
+                        f"stale_exclude:{r.id}:{pat}",
+                        "plumb.stale_exclude",
+                        "Remove unused exclude_glob pattern.",
+                        "warning",
+                    )
 
         return RunResult(
-            repo_root=inv.root,
-            diagnostics=tuple(active_diags),
-            suppressed=tuple(suppressed_diags),
-            unused_suppressions=unused,
-            rules_executed=tuple(r.id for r in active_rules),
-            files_scanned=len(inv.files),
-            rule_stats=tuple(rule_stats),
-            frozen=frozen_sorted,
-            resolved_baseline=resolved_entries,
+            inv.root,
+            tuple(sorted(diags, key=_skey)),
+            tuple(sorted(suppressed, key=_skey)),
+            unused,
+            tuple(r.id for r in active),
+            skipped,
+            len(inv.files),
+            tuple(stats),
+            tuple(sorted(frozen, key=_skey)),
+            resolved,
         )
 
 
 def extractor(
-    id: str,
-    *,
-    version: str = "1",
-    suffixes: tuple[str, ...] = (),
+    id: str, *, suffixes: tuple[str, ...] = ()
 ) -> Callable[[Callable[[FileEntry, Inventory], T]], Extractor[T]]:
-    """Decorator turning a pure per-file function into an Extractor descriptor."""
-
-    def wrap(fn: Callable[[FileEntry, Inventory], T]) -> Extractor[T]:
-        return Extractor(id=id, version=version, fn=fn, suffixes=suffixes)
-
-    return wrap
+    return lambda fn: Extractor(id, fn, suffixes)
 
 
-def derived(
-    id: str,
-    *,
-    requires: tuple[str, ...] = (),
-    version: str = "1",
-) -> Callable[[Callable[[FactStore], T]], Derived[T]]:
-    """Decorator turning a pure FactStore reducer into a Derived descriptor."""
-
-    def wrap(fn: Callable[[FactStore], T]) -> Derived[T]:
-        return Derived(id=id, version=version, requires=requires, fn=fn)
-
-    return wrap
+def query(
+    id: str, *, requires: tuple[str, ...] = ()
+) -> Callable[[Callable[[FactReader, P], T]], Query[P, T]]:
+    return lambda fn: Query(id, fn, requires)
 
 
 def repo_rule(
@@ -442,66 +453,25 @@ def repo_rule(
     code: str,
     description: str = "",
     requires: tuple[str, ...] = (),
+    severity: Severity = "error",
+    allow_empty: bool = False,
     rationale: str = "",
     fix_hint: str = "",
-) -> Callable[[Callable[[FactStore], Sequence[Diagnostic]]], Rule]:
-    """Decorator turning a pure FactStore check function into a repo-scoped Rule."""
-
-    def wrap(fn: Callable[[FactStore], Sequence[Diagnostic]]) -> Rule:
-        return Rule(
-            id=id,
-            code=code,
-            description=description or (fn.__doc__ or "").strip(),
-            requires=requires,
-            fn=fn,
-            scope="repo",
-            rationale=rationale,
-            fix_hint=fix_hint,
-        )
-
-    return wrap
-
-
-def file_rule(
-    id: str,
-    *,
-    code: str,
-    extractor_id: str,
-    description: str = "",
-    suffixes: tuple[str, ...] = (),
-    include_globs: tuple[str, ...] = (),
-    exclude_globs: tuple[str, ...] = (),
-    under: str | None = None,
-    rationale: str = "",
-    fix_hint: str = "",
-) -> Callable[[Callable[[FileEntry, Any, FactStore], Sequence[Diagnostic]]], Rule]:
-    """Decorator turning a pure per-file fact check into a file-scoped Rule."""
-
-    def wrap(fn: Callable[[FileEntry, Any, FactStore], Sequence[Diagnostic]]) -> Rule:
-        def runner(store: FactStore) -> list[Diagnostic]:
-            out: list[Diagnostic] = []
-            for entry, fact_val in store.facts(
-                extractor_id,
-                suffixes=suffixes,
-                include_globs=include_globs,
-                exclude_globs=exclude_globs,
-                under=under,
-            ):
-                out.extend(fn(entry, fact_val, store))
-            return out
-
-        return Rule(
-            id=id,
-            code=code,
-            description=description or (fn.__doc__ or "").strip(),
-            requires=(extractor_id,),
-            fn=runner,
-            scope="file",
-            rationale=rationale,
-            fix_hint=fix_hint,
-        )
-
-    return wrap
+) -> Callable[[Callable[[FactReader], Sequence[Diagnostic]]], Rule]:
+    return lambda fn: Rule(
+        id,
+        code,
+        description or (fn.__doc__ or "").strip(),
+        requires,
+        fn,
+        "repo",
+        None,
+        severity,
+        allow_empty,
+        False,
+        rationale,
+        fix_hint,
+    )
 
 
 def run_rules(
@@ -509,32 +479,18 @@ def run_rules(
     rules: Sequence[Rule],
     *,
     extractors: Sequence[Extractor[Any]] = (),
-    derived_predicates: Sequence[Derived[Any]] = (),
-    suppressions: Sequence[Suppression] = (),
-    strict_suppressions: bool = False,
-    baseline: ViolationBaseline | None = None,
-    audit_rules: bool = False,
-    only_codes: Iterable[str] | None = None,
-    only_ids: Iterable[str] | None = None,
-    exclude_dirs: Iterable[str] | None = None,
-    extra_exclude_dirs: Iterable[str] = (),
+    queries: Sequence[Query[Any, Any]] = (),
+    graph_sources: Sequence[GraphSource] = (),
+    options: RunOptions = RunOptions(),
 ) -> RunResult:
-    """One-shot helper to run a list of rules against repo_root."""
+    """One-shot helper to register descriptors and run rules against repo_root."""
     engine = PlumbEngine()
     for ext in extractors:
         engine.register_extractor(ext)
-    for pred in derived_predicates:
-        engine.register_derived(pred)
+    for q in queries:
+        engine.register_query(q)
+    for src in graph_sources:
+        engine.register_graph_source(src)
     for rule in rules:
         engine.register_rule(rule)
-    return engine.run(
-        repo_root,
-        suppressions=suppressions,
-        strict_suppressions=strict_suppressions,
-        baseline=baseline,
-        audit_rules=audit_rules,
-        only_codes=only_codes,
-        only_ids=only_ids,
-        exclude_dirs=exclude_dirs,
-        extra_exclude_dirs=extra_exclude_dirs,
-    )
+    return engine.run(repo_root, options)

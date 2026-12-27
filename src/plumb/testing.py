@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from plumb.core.types import RunResult
+from plumb.core.model import RunResult
 
 
 def make_repo(tmp_path: Path, files: Mapping[str, str | bytes]) -> Path:

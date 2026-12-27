@@ -135,7 +135,13 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
             elif base is None:
                 for x in rem:
                     emit(x, False)
-        any_a = {"internal": False, "stdlib": True, "eager": True, "in_type_checking": False}
+        any_a = {
+            "internal": False,
+            "stdlib": True,
+            "eager": True,
+            "in_type_checking": False,
+            "symbols": "typing.Any",
+        }
         for ln, col in fact.typing_any_refs:
             edges.append(Edge(mod, "typing.Any", "symbol_ref", fact.rel_path, ln, col, any_a))
     return RelationGraph(
@@ -205,7 +211,7 @@ def _nested(data: Any, *keys: str) -> Any:
 
 def _build_pyp(store: FactReader, params: PyprojectGraphParams) -> RelationGraph:
     parsed, nf = [], {}
-    for entry in store.inventory.iter_files(params.scope, suffixes=(".toml",)):
+    for entry in store.iter_files(params.scope, suffixes=("pyproject.toml",)):
         if PurePosixPath(entry.rel_path).name != "pyproject.toml":
             continue
         if not isinstance(data := store.fact(TOML_DOC, entry.rel_path).data, Mapping):

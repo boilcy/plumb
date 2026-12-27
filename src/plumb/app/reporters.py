@@ -1,4 +1,4 @@
-"""Output formatters (text, JSON, SARIF 2.1.0) for plumb RunResult."""
+"""Output formatters (text, JSON, SARIF 2.1.0, Mermaid, Graphviz DOT)."""
 
 from __future__ import annotations
 
@@ -6,181 +6,156 @@ import json
 from typing import Any
 
 from plumb._version import __version__
-from plumb.core.baseline import BaselineEntry, diagnostic_fingerprint
-from plumb.core.types import Diagnostic, RuleStats, RunResult, Severity, Suppression
+from plumb.core.baseline import diagnostic_fingerprint
+from plumb.core.glob import PlumbConfigError
+from plumb.core.graph import RelationGraph, project_graph
+from plumb.core.model import Diagnostic, RunResult, Severity
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 
-_SEVERITY_RANK: dict[Severity, int] = {"note": 0, "warning": 1, "error": 2}
 
-
-def result_passes(result: RunResult, *, fail_on: Severity = "error") -> bool:
-    """Return True if no active diagnostic meets or exceeds ``fail_on`` severity."""
-    threshold = _SEVERITY_RANK[fail_on]
-    return not any(_SEVERITY_RANK[d.severity] >= threshold for d in result.diagnostics)
-
-
-def format_text(
-    result: RunResult,
-    *,
-    verbose: bool = False,
-    fail_on: Severity = "error",
-) -> str:
-    """Format a RunResult as human-readable terminal text."""
-    suppressed_part = f", {len(result.suppressed)} suppressed" if result.suppressed else ""
-    frozen_part = f", {len(result.frozen)} frozen" if result.frozen else ""
-    rules_count = len(result.rules_executed)
-    files_count = result.files_scanned
-
+def format_text(result: RunResult, *, verbose: bool = False, fail_on: Severity = "error") -> str:
+    """Format a RunResult as concise terminal text (showing fix_hint by default)."""
+    extra_parts = [
+        *(
+            f"{len(v)} {lbl}"
+            for v, lbl in (
+                (result.suppressed, "suppressed"),
+                (result.frozen, "frozen"),
+                (result.skipped_rules, "skipped repo rule(s)"),
+            )
+            if v
+        )
+    ]
+    extra = f", {', '.join(extra_parts)}" if extra_parts else ""
     lines: list[str] = []
     if not result.diagnostics:
         lines.append(
-            f"plumb: OK ({rules_count} rule(s), {files_count} file(s) scanned, "
-            f"0 violations{suppressed_part}{frozen_part})"
+            f"plumb: OK ({len(result.rules_executed)} rule(s), {result.files_scanned} file(s) scanned, 0 violations{extra})"
         )
     else:
-        for diag in result.diagnostics:
-            lines.append(diag.format_text())
-            if verbose and diag.rationale:
-                lines.append(f"  rationale: {diag.rationale}")
-            if diag.fix_hint:
-                lines.append(f"  fix: {diag.fix_hint}")
-
-        status = "OK" if result_passes(result, fail_on=fail_on) else "FAILED"
-        n_diags = len(result.diagnostics)
-        n_errors = sum(1 for d in result.diagnostics if d.severity == "error")
+        for d in result.diagnostics:
+            lines.append(d.format_text())
+            if verbose and d.rule_id:
+                lines.append(f"  rule: {d.rule_id} [{d.severity}]")
+            if verbose and d.rationale:
+                lines.append(f"  rationale: {d.rationale}")
+            if d.fix_hint:
+                lines.append(f"  hint: {d.fix_hint}")
+        status = "FAILED" if result.failed(fail_on) else "OK"
+        n_err = sum(1 for d in result.diagnostics if d.severity == "error")
         lines.append(
-            f"plumb: {status} ({rules_count} rule(s), {files_count} file(s) scanned, "
-            f"{n_diags} violation(s), {n_errors} error(s){suppressed_part}{frozen_part})"
+            f"plumb: {status} ({len(result.rules_executed)} rule(s), {result.files_scanned} file(s) scanned, {len(result.diagnostics)} violation(s), {n_err} error(s){extra})"
         )
-
     if result.resolved_baseline:
         lines.append(
-            f"plumb: {len(result.resolved_baseline)} baseline entry/entries resolved; "
-            "run 'plumb check --baseline <file> --update-baseline' to shrink baseline"
+            f"plumb: {len(result.resolved_baseline)} baseline entry/entries resolved; run 'plumb check --baseline <file> --update-baseline' to shrink baseline"
         )
-
     if verbose and result.rule_stats:
         lines.append("rule stats:")
-        for stat in result.rule_stats:
-            lines.append(
-                f"  {stat.code} {stat.rule_id}: "
-                f"{stat.files_inspected} file(s) inspected, "
-                f"{stat.diagnostics_emitted} diagnostic(s)"
-            )
-
+        lines.extend(
+            f"  {s.code} {s.rule_id}: {s.files_inspected} file(s) inspected, {s.diagnostics_emitted} diagnostic(s)"
+            for s in result.rule_stats
+        )
     return "\n".join(lines)
 
 
-def _diag_to_dict(diag: Diagnostic) -> dict[str, Any]:
+def _diag_dict(d: Diagnostic) -> dict[str, Any]:
     return {
-        "code": diag.code,
-        "path": diag.path,
-        "line": diag.line,
-        "column": diag.column,
-        "severity": diag.severity,
-        "message": diag.message,
-        "rule_id": diag.rule_id,
-        "rationale": diag.rationale,
-        "fix_hint": diag.fix_hint,
-    }
-
-
-def _suppression_to_dict(sup: Suppression) -> dict[str, str]:
-    return {
-        "code": sup.code,
-        "path_glob": sup.path_glob,
-        "reason": sup.reason,
-    }
-
-
-def _baseline_entry_to_dict(entry: BaselineEntry) -> dict[str, str]:
-    return {
-        "code": entry.code,
-        "path": entry.path,
-        "fingerprint": entry.fingerprint,
-        "message": entry.message,
-    }
-
-
-def _rule_stats_to_dict(stat: RuleStats) -> dict[str, Any]:
-    return {
-        "rule_id": stat.rule_id,
-        "code": stat.code,
-        "files_inspected": stat.files_inspected,
-        "diagnostics_emitted": stat.diagnostics_emitted,
+        "code": d.code,
+        "path": d.path,
+        "line": d.line,
+        "column": d.column,
+        "severity": d.severity,
+        "subject": d.subject,
+        "fingerprint": diagnostic_fingerprint(d),
+        "message": d.message,
+        "rule_id": d.rule_id,
+        "rationale": d.rationale,
+        "fix_hint": d.fix_hint,
     }
 
 
 def format_json(result: RunResult, *, fail_on: Severity = "error") -> str:
     """Format a RunResult as deterministic pretty-printed JSON."""
-    payload: dict[str, Any] = {
-        "ok": result_passes(result, fail_on=fail_on),
+    payload = {
+        "ok": not result.failed(fail_on),
         "repo_root": str(result.repo_root),
         "files_scanned": result.files_scanned,
         "rules_executed": list(result.rules_executed),
-        "diagnostics": [_diag_to_dict(d) for d in result.diagnostics],
-        "suppressed": [_diag_to_dict(d) for d in result.suppressed],
-        "unused_suppressions": [_suppression_to_dict(s) for s in result.unused_suppressions],
-        "frozen": [_diag_to_dict(d) for d in result.frozen],
-        "resolved_baseline": [_baseline_entry_to_dict(e) for e in result.resolved_baseline],
-        "rule_stats": [_rule_stats_to_dict(s) for s in result.rule_stats],
+        "skipped_rules": list(result.skipped_rules),
+        "diagnostics": [_diag_dict(d) for d in result.diagnostics],
+        "suppressed": [_diag_dict(d) for d in result.suppressed],
+        "unused_suppressions": [
+            {"code": s.code, "path_glob": s.path_glob, "reason": s.reason}
+            for s in result.unused_suppressions
+        ],
+        "frozen": [_diag_dict(d) for d in result.frozen],
+        "resolved_baseline": [
+            {
+                "code": e.code,
+                "path": e.path,
+                "subject": e.subject,
+                "fingerprint": e.fingerprint,
+                "message": e.message,
+            }
+            for e in result.resolved_baseline
+        ],
+        "rule_stats": [
+            {
+                "rule_id": s.rule_id,
+                "code": s.code,
+                "files_inspected": s.files_inspected,
+                "diagnostics_emitted": s.diagnostics_emitted,
+                "stale_excludes": list(s.stale_excludes),
+            }
+            for s in result.rule_stats
+        ],
     }
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
-def _sarif_rule_descriptor(diag: Diagnostic) -> dict[str, Any]:
-    descriptor: dict[str, Any] = {"id": diag.code}
-    if diag.rule_id:
-        descriptor["name"] = diag.rule_id
-    if diag.rationale:
-        descriptor["fullDescription"] = {"text": diag.rationale}
-    if diag.fix_hint:
-        descriptor["help"] = {"text": diag.fix_hint}
-    return descriptor
-
-
-def _sarif_result_entry(diag: Diagnostic) -> dict[str, Any]:
-    physical_location: dict[str, Any] = {
-        "artifactLocation": {"uri": diag.path or "."},
-    }
-    if diag.line is not None and diag.line >= 1:
-        region: dict[str, Any] = {"startLine": diag.line}
-        if diag.column is not None and diag.column >= 1:
-            region["startColumn"] = diag.column
-        physical_location["region"] = region
-
-    entry: dict[str, Any] = {
-        "ruleId": diag.code,
-        "level": diag.severity,
-        "message": {"text": diag.message},
-        "locations": [{"physicalLocation": physical_location}],
-        "partialFingerprints": {"plumb/v1": diagnostic_fingerprint(diag)},
-    }
-    props: dict[str, str] = {}
-    if diag.rule_id:
-        props["rule_id"] = diag.rule_id
-    if diag.rationale:
-        props["rationale"] = diag.rationale
-    if diag.fix_hint:
-        props["fix_hint"] = diag.fix_hint
-    if props:
-        entry["properties"] = props
-    return entry
-
-
 def format_sarif(result: RunResult, *, tool_version: str = __version__) -> str:
-    """Format a RunResult as a valid SARIF 2.1.0 JSON document."""
+    """Format a RunResult as SARIF 2.1.0 JSON with plumb/v2 partialFingerprints."""
     rules_by_code: dict[str, dict[str, Any]] = {}
-    for diag in result.diagnostics:
-        if diag.code not in rules_by_code:
-            rules_by_code[diag.code] = _sarif_rule_descriptor(diag)
-
-    sarif_rules = [rules_by_code[code] for code in sorted(rules_by_code)]
-    sarif_results = [_sarif_result_entry(diag) for diag in result.diagnostics]
-
-    document: dict[str, Any] = {
+    sarif_results: list[dict[str, Any]] = []
+    for d in result.diagnostics:
+        if d.code not in rules_by_code:
+            desc: dict[str, Any] = {"id": d.code}
+            if d.rule_id:
+                desc["name"] = d.rule_id
+            if d.rationale:
+                desc["fullDescription"] = {"text": d.rationale}
+            if d.fix_hint:
+                desc["help"] = {"text": d.fix_hint}
+            rules_by_code[d.code] = desc
+        phys: dict[str, Any] = {"artifactLocation": {"uri": d.path or "."}}
+        if d.line is not None and d.line >= 1:
+            reg: dict[str, Any] = {"startLine": d.line}
+            if d.column is not None and d.column >= 1:
+                reg["startColumn"] = d.column
+            phys["region"] = reg
+        entry: dict[str, Any] = {
+            "ruleId": d.code,
+            "level": d.severity,
+            "message": {"text": d.message},
+            "locations": [{"physicalLocation": phys}],
+            "partialFingerprints": {"plumb/v2": diagnostic_fingerprint(d)},
+        }
+        if props := {
+            k: v
+            for k, v in (
+                ("rule_id", d.rule_id),
+                ("subject", d.subject),
+                ("rationale", d.rationale),
+                ("fix_hint", d.fix_hint),
+            )
+            if v
+        }:
+            entry["properties"] = props
+        sarif_results.append(entry)
+    doc = {
         "$schema": SARIF_SCHEMA,
         "version": SARIF_VERSION,
         "runs": [
@@ -189,11 +164,80 @@ def format_sarif(result: RunResult, *, tool_version: str = __version__) -> str:
                     "driver": {
                         "name": "plumb",
                         "version": tool_version,
-                        "rules": sarif_rules,
+                        "rules": [rules_by_code[c] for c in sorted(rules_by_code)],
                     }
                 },
                 "results": sarif_results,
             }
         ],
     }
-    return json.dumps(document, indent=2, ensure_ascii=False)
+    return json.dumps(doc, indent=2, ensure_ascii=False)
+
+
+def _graph_nodes_edges(
+    graph: RelationGraph, *, include_isolated: bool, collapse: int | None
+) -> tuple[list[str], list[tuple[str, str]]]:
+    if collapse is not None and collapse < 1:
+        raise PlumbConfigError(f"--collapse depth must be >= 1, got {collapse}")
+    internal = tuple(
+        e for e in graph.edges if e.attrs.get("internal", e.dst in graph.nodes) and e.src != e.dst
+    )
+    if collapse is not None:
+        sub = RelationGraph(graph.source, graph.nodes, graph.node_files, internal)
+        adj, _ = project_graph(
+            sub,
+            lambda n: ("/" if "/" in n else ".").join(n.split("/" if "/" in n else ".")[:collapse]),
+        )
+    else:
+        adj = {n: set() for n in graph.nodes}
+        for e in internal:
+            adj.setdefault(e.src, set()).add(e.dst)
+            adj.setdefault(e.dst, set())
+    edge_pairs, connected = [], set()
+    for src in sorted(adj):
+        for dst in sorted(adj[src]):
+            edge_pairs.append((src, dst))
+            connected.update((src, dst))
+    return (sorted(adj) if include_isolated else sorted(connected)), edge_pairs
+
+
+def format_mermaid(
+    graph: RelationGraph,
+    *,
+    title: str = "",
+    direction: str = "LR",
+    include_isolated: bool = False,
+    collapse: int | None = None,
+) -> str:
+    """Render a RelationGraph as a deterministic Mermaid flowchart."""
+    nodes, edges = _graph_nodes_edges(graph, include_isolated=include_isolated, collapse=collapse)
+    lines = [f"%% {s}"] if (s := title.replace("\r", " ").replace("\n", " ").strip()) else []
+    lines.append(f"flowchart {direction}")
+    ids = {n: f"n{i}" for i, n in enumerate(nodes)}
+    for n in nodes:
+        esc = n.replace("\\", "\\\\").replace('"', "&quot;").replace("\r", " ").replace("\n", " ")
+        lines.append(f'    {ids[n]}["{esc}"]')
+    lines.extend(f"    {ids[s]} --> {ids[d]}" for s, d in edges)
+    return "\n".join(lines)
+
+
+def _dot_esc(s: str) -> str:
+    return s.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
+
+
+def format_dot(
+    graph: RelationGraph,
+    *,
+    title: str = "plumb",
+    include_isolated: bool = False,
+    collapse: int | None = None,
+) -> str:
+    """Render a RelationGraph as a deterministic Graphviz DOT digraph."""
+    nodes, edges = _graph_nodes_edges(graph, include_isolated=include_isolated, collapse=collapse)
+    lines = [
+        f'digraph "{_dot_esc(title)}" {{',
+        *(f'  "{_dot_esc(n)}";' for n in nodes),
+        *(f'  "{_dot_esc(s)}" -> "{_dot_esc(d)}";' for s, d in edges),
+        "}",
+    ]
+    return "\n".join(lines)

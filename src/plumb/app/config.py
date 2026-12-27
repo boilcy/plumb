@@ -1,456 +1,294 @@
-"""TOML configuration parser and repository-local Python plugin loader for plumb."""
+"""Strict TOML configuration parser, [groups] expander, and programmatic run_config()."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
-import hashlib
-import importlib
-import importlib.util
-import inspect
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-import sys
 import tomllib
-from types import MappingProxyType, ModuleType
 from typing import Any
 
-from plumb.core.engine import PlumbConfigError, PlumbEngine
-from plumb.core.types import Derived, Extractor, Rule, Suppression
+from plumb.app.builtin import build_default_engine
+from plumb.app.plugins import load_plugin
+from plumb.core.baseline import load_baseline
+from plumb.core.engine import PlumbEngine, RunOptions
+from plumb.core.glob import PlumbConfigError
+from plumb.core.model import EmptyBehavior, Rule, RunResult, Severity, Suppression
+from plumb.core.scanner import ScanOptions
 
-_EMPTY_FACTORIES: Mapping[str, Callable[..., Rule]] = MappingProxyType({})
-_VALID_TOP_LEVEL_KEYS = frozenset({"plumb", "rules", "suppressions"})
-_VALID_PLUMB_KEYS = frozenset(
-    {"exclude_dirs", "extra_exclude_dirs", "plugins", "strict_suppressions", "detect_sparse"}
+_TOP_KEYS = frozenset({"plumb", "groups", "rules", "suppressions"})
+_PLUMB_KEYS = frozenset(
+    {
+        "default_excludes",
+        "respect_gitignore",
+        "exclude",
+        "plugins",
+        "strict_suppressions",
+        "empty_rule_behavior",
+        "detect_sparse",
+        "fail_on",
+    }
 )
-_VALID_SUPPRESSION_KEYS = frozenset({"code", "path_glob", "reason"})
-_RESERVED_RULE_KEYS = frozenset(
-    {"id", "code", "type", "description", "rationale", "fix_hint", "params"}
-)
-_OPTIONAL_RULE_META = ("description", "rationale", "fix_hint")
-
-
-@dataclass(frozen=True, slots=True)
-class ScanConfig:
-    """Scan-only settings loaded from plumb.toml without executing plugins or rules."""
-
-    config_path: Path | None
-    exclude_dirs: tuple[str, ...] | None
-    extra_exclude_dirs: tuple[str, ...]
-    detect_sparse: bool
+_SUP_KEYS = frozenset({"code", "path_glob", "reason"})
+_VALID_EMPTY = frozenset({"error", "warn", "allow"})
+_VALID_FAIL = frozenset({"error", "warning", "note"})
 
 
 @dataclass(frozen=True, slots=True)
 class LoadedConfig:
-    """Normalized settings loaded from plumb.toml (or defaults when absent)."""
-
     config_path: Path | None
-    exclude_dirs: tuple[str, ...] | None
-    extra_exclude_dirs: tuple[str, ...]
+    scan: ScanOptions
     strict_suppressions: bool
-    detect_sparse: bool
+    empty_rule_behavior: EmptyBehavior
+    fail_on: Severity
     suppressions: tuple[Suppression, ...]
     plugins: tuple[str, ...]
 
 
-def _resolve_config_path(repo_root: Path, config_path: Path | None) -> Path | None:
-    if config_path is not None:
-        if config_path.is_absolute():
-            if not config_path.is_file():
-                raise PlumbConfigError(f"Config file not found: {config_path}")
-            return config_path.resolve()
-        if config_path.is_file():
-            return config_path.resolve()
-        candidate = repo_root / config_path
-        if candidate.is_file():
-            return candidate.resolve()
-        raise PlumbConfigError(f"Config file not found: {config_path}")
-
-    default_path = repo_root / "plumb.toml"
-    if default_path.is_file():
-        return default_path.resolve()
-    return None
+def _resolve_config(root: Path, cfg: Path | None) -> Path | None:
+    if cfg is not None:
+        for cand in [cfg] if cfg.is_absolute() else [cfg, root / cfg]:
+            if cand.is_file():
+                return cand.resolve()
+        raise PlumbConfigError(f"Config file not found: {cfg}")
+    dp = root / "plumb.toml"
+    return dp.resolve() if dp.is_file() else None
 
 
-def _parse_str_list(
-    table: Mapping[str, Any],
-    key: str,
-    *,
-    context: str,
-    allow_empty_items: bool = False,
+def _slist(
+    tbl: Mapping[str, Any], key: str, ctx: str, *, allow_empty: bool = False
 ) -> tuple[str, ...]:
-    value = table[key]
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise PlumbConfigError(f"{context}.{key} must be a list of strings")
-    if not allow_empty_items and any(not v.strip() for v in value):
-        raise PlumbConfigError(f"{context}.{key} must not contain empty strings")
-    return tuple(value)
+    val = tbl[key]
+    if not isinstance(val, list) or not all(isinstance(v, str) for v in val):
+        raise PlumbConfigError(f"{ctx}.{key} must be a list of strings")
+    if not allow_empty and any(not v.strip() for v in val):
+        raise PlumbConfigError(f"{ctx}.{key} must not contain empty strings")
+    return tuple(val)
 
 
-def _parse_bool(table: Mapping[str, Any], key: str, *, default: bool, context: str) -> bool:
-    if key not in table:
+def _bool(tbl: Mapping[str, Any], key: str, default: bool, ctx: str) -> bool:
+    if key not in tbl:
         return default
-    value = table[key]
-    if not isinstance(value, bool):
-        raise PlumbConfigError(f"{context}.{key} must be a boolean")
-    return value
+    if not isinstance(val := tbl[key], bool):
+        raise PlumbConfigError(f"{ctx}.{key} must be a boolean")
+    return val
 
 
-def _load_plugin_module(
-    spec_str: str,
-    repo_root: Path,
-    *,
-    config_dir: Path | None = None,
-) -> ModuleType:
-    repo_root_str = str(repo_root)
-    added_to_path = False
-    if repo_root_str not in sys.path:
-        sys.path.insert(0, repo_root_str)
-        added_to_path = True
-
+def _read_tables(
+    root: Path, cfg: Path | None
+) -> tuple[Path | None, dict[str, Any], dict[str, Any]]:
+    resolved = _resolve_config(root, cfg)
+    if resolved is None:
+        return None, {}, {}
     try:
-        is_file_spec = spec_str.endswith(".py") or "/" in spec_str or "\\" in spec_str
-        if is_file_spec:
-            raw_path = Path(spec_str)
-            if raw_path.is_absolute():
-                plugin_path = raw_path.resolve()
-            else:
-                plugin_path = (repo_root / raw_path).resolve()
-                if config_dir is not None:
-                    config_candidate = (config_dir / raw_path).resolve()
-                    if config_candidate.is_file():
-                        plugin_path = config_candidate
-            if not plugin_path.is_file():
-                raise PlumbConfigError(f"Plugin file not found: {spec_str!r} ({plugin_path})")
-            digest = hashlib.sha256(str(plugin_path).encode("utf-8")).hexdigest()[:12]
-            mod_name = f"_plumb_plugin_{plugin_path.stem}_{digest}"
-            spec = importlib.util.spec_from_file_location(mod_name, plugin_path)
-            if spec is None or spec.loader is None:
-                raise PlumbConfigError(f"Unable to load plugin spec from {plugin_path}")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[mod_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception as exc:
-                sys.modules.pop(mod_name, None)
-                raise PlumbConfigError(f"Failed to execute plugin {spec_str!r}: {exc}") from exc
-            return module
+        raw = tomllib.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise PlumbConfigError(f"Failed to parse {resolved}: {exc}") from exc
+    if unk := sorted(set(raw) - _TOP_KEYS):
+        raise PlumbConfigError(f"Unknown top-level key(s) in {resolved}: {', '.join(unk)}")
+    ptbl = raw.get("plumb", {})
+    if not isinstance(ptbl, dict):
+        raise PlumbConfigError("[plumb] must be a table")
+    if unk_p := sorted(set(ptbl) - _PLUMB_KEYS):
+        raise PlumbConfigError(f"Unknown key(s) in [plumb]: {', '.join(unk_p)}")
+    return resolved, raw, ptbl
 
-        importlib.invalidate_caches()
+
+def _scan_opts(ptbl: Mapping[str, Any]) -> ScanOptions:
+    exc = _slist(ptbl, "exclude", "[plumb]", allow_empty=True) if "exclude" in ptbl else ()
+    return ScanOptions(
+        default_excludes=_bool(ptbl, "default_excludes", True, "[plumb]"),
+        respect_gitignore=_bool(ptbl, "respect_gitignore", True, "[plumb]"),
+        exclude=exc,
+        detect_sparse=_bool(ptbl, "detect_sparse", False, "[plumb]"),
+    )
+
+
+def load_scan_config(repo_root: Path, *, config_path: Path | None = None) -> ScanOptions:
+    """Load only [plumb] scanner options without executing plugins or instantiating rules."""
+    return _scan_opts(_read_tables(repo_root.resolve(), config_path)[2])
+
+
+def load_plugin_specs(
+    repo_root: Path, *, config_path: Path | None = None
+) -> tuple[Path | None, tuple[str, ...]]:
+    """Read [plumb].plugins without executing them (for conditional plugin loading)."""
+    resolved, _, ptbl = _read_tables(repo_root.resolve(), config_path)
+    return resolved, (_slist(ptbl, "plugins", "[plumb]") if "plugins" in ptbl else ())
+
+
+def _expand_str_list(items: Sequence[str], resolver: Any, ctx: str) -> list[str]:
+    out: list[str] = []
+    for s in items:
+        if s.startswith("@@"):
+            out.append(s[1:])
+        elif s.startswith("@"):
+            out.extend(resolver(s[1:], ctx))
+        else:
+            out.append(s)
+    return out
+
+
+def _parse_groups(raw_groups: Any) -> dict[str, tuple[str, ...]]:
+    if raw_groups is None:
+        return {}
+    if not isinstance(raw_groups, dict):
+        raise PlumbConfigError("[groups] must be a table")
+    raw_map: dict[str, tuple[str, ...]] = {}
+    for k in raw_groups:
+        if not isinstance(k, str) or not k.strip():
+            raise PlumbConfigError("[groups] keys must be non-empty strings")
+        raw_map[k] = _slist(raw_groups, k, "[groups]")
+    resolved: dict[str, tuple[str, ...]] = {}
+    visiting: list[str] = []
+
+    def resolve(name: str, ctx: str) -> tuple[str, ...]:
+        if name in resolved:
+            return resolved[name]
+        if name not in raw_map:
+            raise PlumbConfigError(f"Unknown group reference '@{name}' in {ctx}")
+        if name in visiting:
+            cyc = " -> ".join([*visiting[visiting.index(name) :], name])
+            raise PlumbConfigError(f"Cyclic [groups] reference: {cyc}")
+        visiting.append(name)
         try:
-            return importlib.import_module(spec_str)
-        except Exception as exc:
-            raise PlumbConfigError(f"Failed to import plugin {spec_str!r}: {exc}") from exc
-    finally:
-        if added_to_path:
-            try:
-                sys.path.remove(repo_root_str)
-            except ValueError:
-                pass
+            vals = tuple(_expand_str_list(raw_map[name], resolve, f"[groups].{name}"))
+        finally:
+            visiting.pop()
+        resolved[name] = vals
+        return vals
+
+    for k in sorted(raw_map):
+        resolve(k, f"[groups].{k}")
+    return resolved
 
 
-def _register_plugin(
-    engine: PlumbEngine,
-    spec_str: str,
-    repo_root: Path,
-    factories: dict[str, Callable[..., Rule]],
-    *,
-    config_dir: Path | None = None,
-) -> None:
-    module = _load_plugin_module(spec_str, repo_root, config_dir=config_dir)
+def _expand(val: Any, groups: Mapping[str, tuple[str, ...]], ctx: str) -> Any:
+    if isinstance(val, list):
+        if all(isinstance(x, str) for x in val):
 
-    extra_factories = getattr(module, "RULE_FACTORIES", None)
-    if extra_factories is not None:
-        if not isinstance(extra_factories, Mapping):
-            raise PlumbConfigError(f"Plugin {spec_str!r}: RULE_FACTORIES must be a mapping")
-        for name, fn in extra_factories.items():
-            if not isinstance(name, str) or not callable(fn):
-                raise PlumbConfigError(
-                    f"Plugin {spec_str!r}: RULE_FACTORIES entries must map str -> callable"
-                )
-            factories[name] = fn
+            def lookup(g: str, c: str) -> tuple[str, ...]:
+                if g not in groups:
+                    raise PlumbConfigError(f"Unknown group reference '@{g}' in {c}")
+                return groups[g]
 
-    register_fn = getattr(module, "register", None)
-    if callable(register_fn):
-        try:
-            register_fn(engine)
-        except PlumbConfigError:
-            raise
-        except Exception as exc:
-            raise PlumbConfigError(f"Plugin {spec_str!r} register(engine) failed: {exc}") from exc
-        return
-
-    found_any = extra_factories is not None
-    extractors = getattr(module, "EXTRACTORS", None)
-    if extractors is not None:
-        found_any = True
-        for ext in extractors:
-            if not isinstance(ext, Extractor):
-                raise PlumbConfigError(
-                    f"Plugin {spec_str!r}: EXTRACTORS entries must be Extractor instances"
-                )
-            engine.register_extractor(ext)
-
-    derived_items = getattr(module, "DERIVED", None)
-    if derived_items is not None:
-        found_any = True
-        for pred in derived_items:
-            if not isinstance(pred, Derived):
-                raise PlumbConfigError(
-                    f"Plugin {spec_str!r}: DERIVED entries must be Derived instances"
-                )
-            engine.register_derived(pred)
-
-    rules = getattr(module, "RULES", None)
-    if rules is not None:
-        found_any = True
-        for rule in rules:
-            if not isinstance(rule, Rule):
-                raise PlumbConfigError(f"Plugin {spec_str!r}: RULES entries must be Rule instances")
-            engine.register_rule(rule)
-
-    if not found_any:
-        raise PlumbConfigError(
-            f"Plugin {spec_str!r} must define register(engine) or at least one of "
-            "EXTRACTORS, DERIVED, RULES, RULE_FACTORIES"
-        )
+            return _expand_str_list(val, lookup, ctx)
+        return [_expand(x, groups, f"{ctx}[{i}]") for i, x in enumerate(val)]
+    return (
+        {k: _expand(v, groups, f"{ctx}.{k}") for k, v in val.items()}
+        if isinstance(val, dict)
+        else val
+    )
 
 
 def _instantiate_rule(
-    idx: int,
-    item: Any,
-    factories: Mapping[str, Callable[..., Rule]],
+    idx: int, item: Any, engine: PlumbEngine, groups: Mapping[str, tuple[str, ...]]
 ) -> Rule:
     ctx = f"rules[{idx}]"
     if not isinstance(item, dict):
         raise PlumbConfigError(f"{ctx} must be a table")
-
-    for req_key in ("id", "code", "type"):
-        val = item.get(req_key)
-        if not isinstance(val, str) or not val.strip():
-            raise PlumbConfigError(f"{ctx}.{req_key} is required and must be a non-empty string")
-
-    rule_id: str = item["id"].strip()
-    rule_code: str = item["code"].strip()
-    rule_type: str = item["type"].strip()
-
-    factory = factories.get(rule_type)
-    if factory is None:
-        available = ", ".join(sorted(factories)) or "(none)"
-        raise PlumbConfigError(
-            f"{ctx} ({rule_id!r}): unknown rule type {rule_type!r}; available: {available}"
-        )
-
-    meta_overrides: dict[str, str] = {}
-    for meta_key in _OPTIONAL_RULE_META:
-        if meta_key in item:
-            meta_val = item[meta_key]
-            if not isinstance(meta_val, str):
-                raise PlumbConfigError(f"{ctx}.{meta_key} must be a string")
-            meta_overrides[meta_key] = meta_val
-
-    flat_params = {k: v for k, v in item.items() if k not in _RESERVED_RULE_KEYS}
-    nested_params: dict[str, Any] = {}
     if "params" in item:
-        raw_params = item["params"]
-        if not isinstance(raw_params, dict):
-            raise PlumbConfigError(f"{ctx}.params must be a table")
-        overlap = set(raw_params) & set(flat_params)
-        if overlap:
-            names = ", ".join(sorted(overlap))
-            raise PlumbConfigError(
-                f"{ctx} ({rule_id!r}): parameter(s) specified both inline and in params: {names}"
-            )
-        nested_params = dict(raw_params)
-
-    sig = inspect.signature(factory)
-    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-
-    call_kwargs: dict[str, Any] = {"id": rule_id, "code": rule_code}
-    post_meta: dict[str, str] = {}
-    for meta_key, meta_val in meta_overrides.items():
-        if accepts_var_kw or meta_key in sig.parameters:
-            call_kwargs[meta_key] = meta_val
-        else:
-            post_meta[meta_key] = meta_val
-
-    call_kwargs.update(flat_params)
-    call_kwargs.update(nested_params)
-
+        raise PlumbConfigError(
+            f"{ctx}: nested 'params' was removed in v0.3.0; flatten under [[rules]]"
+        )
+    for req in ("id", "code", "type"):
+        if not isinstance(item.get(req), str) or not item[req].strip():
+            raise PlumbConfigError(f"{ctx}.{req} is required and must be a non-empty string")
+    rid, rcode, rtype = item["id"].strip(), item["code"].strip(), item["type"].strip()
+    if (factory := engine.rule_factories.get(rtype)) is None:
+        avail = ", ".join(sorted(engine.rule_factories)) or "(none)"
+        raise PlumbConfigError(f"{ctx} ({rid!r}): unknown rule type {rtype!r}; available: {avail}")
+    kw = {"id": rid, "code": rcode}
+    for k, v in item.items():
+        if k not in ("id", "code", "type"):
+            kw[k] = _expand(v, groups, f"{ctx}.{k}")
     try:
-        rule = factory(**call_kwargs)
+        rule = factory(**kw)
     except PlumbConfigError:
         raise
     except (TypeError, ValueError) as exc:
-        raise PlumbConfigError(
-            f"{ctx} ({rule_id!r}, type={rule_type!r}): invalid rule parameters: {exc}"
-        ) from exc
-
+        raise PlumbConfigError(f"{ctx} ({rid!r}, type={rtype!r}): {exc}") from exc
     if not isinstance(rule, Rule):
-        raise PlumbConfigError(
-            f"{ctx} ({rule_id!r}, type={rule_type!r}): factory did not return a Rule"
-        )
-
-    if post_meta:
-        rule = replace(rule, **post_meta)
+        raise PlumbConfigError(f"{ctx} ({rid!r}, type={rtype!r}): factory did not return Rule")
     return rule
 
 
-def _parse_suppressions(raw_list: Any) -> tuple[Suppression, ...]:
-    if not isinstance(raw_list, list):
+def _parse_suppressions(raw: Any) -> tuple[Suppression, ...]:
+    if not isinstance(raw, list):
         raise PlumbConfigError("suppressions must be an array of tables")
-
     out: list[Suppression] = []
-    for idx, item in enumerate(raw_list):
-        ctx = f"suppressions[{idx}]"
-        if not isinstance(item, dict):
-            raise PlumbConfigError(f"{ctx} must be a table")
-        unknown_sup = sorted(set(item) - _VALID_SUPPRESSION_KEYS)
-        if unknown_sup:
-            raise PlumbConfigError(f"{ctx}: unknown key(s): {', '.join(unknown_sup)}")
-        code = item.get("code")
-        path_glob = item.get("path_glob")
-        reason = item.get("reason")
-        if not isinstance(code, str) or not code.strip():
-            raise PlumbConfigError(f"{ctx}.code is required and must be a non-empty string")
-        if not isinstance(path_glob, str) or not path_glob.strip():
-            raise PlumbConfigError(f"{ctx}.path_glob is required and must be a non-empty string")
-        if not isinstance(reason, str) or not reason.strip():
-            raise PlumbConfigError(f"{ctx}.reason is required and must be a non-empty string")
-        out.append(
-            Suppression(
-                code=code.strip(),
-                path_glob=path_glob.strip(),
-                reason=reason.strip(),
-            )
-        )
+    for i, item in enumerate(raw):
+        ctx = f"suppressions[{i}]"
+        if not isinstance(item, dict) or (set(item) - _SUP_KEYS):
+            raise PlumbConfigError(f"{ctx} must be a table with keys: code, path_glob, reason")
+        vals = [item.get(k) for k in ("code", "path_glob", "reason")]
+        if not all(isinstance(v, str) and v.strip() for v in vals):
+            raise PlumbConfigError(f"{ctx} requires non-empty strings for code, path_glob, reason")
+        out.append(Suppression(vals[0].strip(), vals[1].strip(), vals[2].strip()))
     return tuple(out)
 
 
-def _read_config_tables(
-    resolved_root: Path,
-    config_path: Path | None,
-) -> tuple[Path | None, dict[str, Any], dict[str, Any]]:
-    resolved_config = _resolve_config_path(resolved_root, config_path)
-    if resolved_config is None:
-        return None, {}, {}
-
-    try:
-        raw = tomllib.loads(resolved_config.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise PlumbConfigError(f"Failed to parse {resolved_config}: {exc}") from exc
-
-    unknown_top = sorted(set(raw) - _VALID_TOP_LEVEL_KEYS)
-    if unknown_top:
-        raise PlumbConfigError(
-            f"Unknown top-level key(s) in {resolved_config}: {', '.join(unknown_top)}"
-        )
-
-    plumb_tbl = raw.get("plumb", {})
-    if not isinstance(plumb_tbl, dict):
-        raise PlumbConfigError("[plumb] must be a table")
-
-    unknown_plumb = sorted(set(plumb_tbl) - _VALID_PLUMB_KEYS)
-    if unknown_plumb:
-        raise PlumbConfigError(f"Unknown key(s) in [plumb]: {', '.join(unknown_plumb)}")
-
-    return resolved_config, raw, plumb_tbl
-
-
-def _parse_scan_config(
-    resolved_config: Path | None,
-    plumb_tbl: Mapping[str, Any],
-) -> ScanConfig:
-    exclude_dirs = (
-        _parse_str_list(plumb_tbl, "exclude_dirs", context="[plumb]")
-        if "exclude_dirs" in plumb_tbl
-        else None
-    )
-    extra_exclude_dirs = (
-        _parse_str_list(plumb_tbl, "extra_exclude_dirs", context="[plumb]")
-        if "extra_exclude_dirs" in plumb_tbl
-        else ()
-    )
-    detect_sparse = _parse_bool(plumb_tbl, "detect_sparse", default=False, context="[plumb]")
-    return ScanConfig(
-        config_path=resolved_config,
-        exclude_dirs=exclude_dirs,
-        extra_exclude_dirs=extra_exclude_dirs,
-        detect_sparse=detect_sparse,
-    )
-
-
-def load_scan_config(
-    repo_root: Path,
-    *,
-    config_path: Path | None = None,
-) -> ScanConfig:
-    """Load [plumb] scan settings without importing plugins or instantiating rules."""
-    resolved_root = repo_root.resolve()
-    resolved_config, _raw, plumb_tbl = _read_config_tables(resolved_root, config_path)
-    if resolved_config is None:
-        return ScanConfig(
-            config_path=None,
-            exclude_dirs=None,
-            extra_exclude_dirs=(),
-            detect_sparse=False,
-        )
-    return _parse_scan_config(resolved_config, plumb_tbl)
-
-
 def load_config_into_engine(
-    engine: PlumbEngine,
+    engine: PlumbEngine, repo_root: Path, *, config_path: Path | None = None
+) -> LoadedConfig:
+    """Load plumb.toml settings, plugins, [groups], rules, and suppressions into engine."""
+    root = repo_root.resolve()
+    resolved, raw, ptbl = _read_tables(root, config_path)
+    if resolved is None:
+        return LoadedConfig(None, ScanOptions(), True, "error", "error", (), ())
+    scan = _scan_opts(ptbl)
+    plugins = _slist(ptbl, "plugins", "[plumb]") if "plugins" in ptbl else ()
+    strict_sup = _bool(ptbl, "strict_suppressions", True, "[plumb]")
+    empty_beh = ptbl.get("empty_rule_behavior", "error")
+    if not isinstance(empty_beh, str) or empty_beh not in _VALID_EMPTY:
+        raise PlumbConfigError(f"[plumb].empty_rule_behavior must be one of {sorted(_VALID_EMPTY)}")
+    fail_on = ptbl.get("fail_on", "error")
+    if not isinstance(fail_on, str) or fail_on not in _VALID_FAIL:
+        raise PlumbConfigError(f"[plumb].fail_on must be one of {sorted(_VALID_FAIL)}")
+    for spec in plugins:
+        load_plugin(engine, spec, root, config_dir=resolved.parent)
+    groups = _parse_groups(raw.get("groups"))
+    if not isinstance(rules_raw := raw.get("rules", []), list):
+        raise PlumbConfigError("rules must be an array of tables")
+    for i, item in enumerate(rules_raw):
+        engine.register_rule(_instantiate_rule(i, item, engine, groups))
+    sups = _parse_suppressions(raw.get("suppressions", []))
+    return LoadedConfig(resolved, scan, strict_sup, empty_beh, fail_on, sups, plugins)  # type: ignore[arg-type]
+
+
+def run_config(
     repo_root: Path,
     *,
     config_path: Path | None = None,
-    rule_factories: Mapping[str, Callable[..., Rule]] = _EMPTY_FACTORIES,
-) -> LoadedConfig:
-    """Load plumb.toml settings, plugins, declarative rules, and suppressions into engine."""
-    resolved_root = repo_root.resolve()
-    resolved_config, raw, plumb_tbl = _read_config_tables(resolved_root, config_path)
-    if resolved_config is None:
-        return LoadedConfig(
-            config_path=None,
-            exclude_dirs=None,
-            extra_exclude_dirs=(),
-            strict_suppressions=False,
-            detect_sparse=False,
-            suppressions=(),
-            plugins=(),
-        )
-
-    scan = _parse_scan_config(resolved_config, plumb_tbl)
-    plugins = (
-        _parse_str_list(plumb_tbl, "plugins", context="[plumb]") if "plugins" in plumb_tbl else ()
+    only_codes: Sequence[str] | None = None,
+    only_ids: Sequence[str] | None = None,
+    files: Sequence[Path | str] | None = None,
+    no_exclude: bool = False,
+    baseline_path: Path | None = None,
+    strict_suppressions: bool | None = None,
+    strict_baseline: bool = False,
+    empty_rule_behavior: EmptyBehavior | None = None,
+) -> RunResult:
+    """Programmatic entrypoint: build default engine, load plumb.toml, and run rules."""
+    root = repo_root.resolve()
+    if not root.is_dir():
+        raise PlumbConfigError(f"Repository root is not a directory: {repo_root}")
+    engine = build_default_engine()
+    ld = load_config_into_engine(engine, root, config_path=config_path)
+    opts = RunOptions(
+        only_codes=tuple(only_codes) if only_codes is not None else None,
+        only_ids=tuple(only_ids) if only_ids is not None else None,
+        suppressions=ld.suppressions,
+        strict_suppressions=ld.strict_suppressions
+        if strict_suppressions is None
+        else strict_suppressions,
+        baseline=load_baseline(baseline_path) if baseline_path is not None else None,
+        strict_baseline=strict_baseline,
+        empty_rule_behavior=ld.empty_rule_behavior
+        if empty_rule_behavior is None
+        else empty_rule_behavior,
+        scan=ld.scan,
+        files=tuple(files) if files is not None else None,
+        no_exclude=no_exclude,
     )
-    strict_suppressions = _parse_bool(
-        plumb_tbl, "strict_suppressions", default=False, context="[plumb]"
-    )
-
-    factories = dict(rule_factories)
-    for plugin_spec in plugins:
-        _register_plugin(
-            engine,
-            plugin_spec,
-            resolved_root,
-            factories,
-            config_dir=resolved_config.parent,
-        )
-
-    rules_raw = raw.get("rules", [])
-    if not isinstance(rules_raw, list):
-        raise PlumbConfigError("rules must be an array of tables")
-    for idx, item in enumerate(rules_raw):
-        rule = _instantiate_rule(idx, item, factories)
-        engine.register_rule(rule)
-
-    suppressions = _parse_suppressions(raw.get("suppressions", []))
-
-    return LoadedConfig(
-        config_path=scan.config_path,
-        exclude_dirs=scan.exclude_dirs,
-        extra_exclude_dirs=scan.extra_exclude_dirs,
-        strict_suppressions=strict_suppressions,
-        detect_sparse=scan.detect_sparse,
-        suppressions=suppressions,
-        plugins=plugins,
-    )
+    return engine.run(root, opts)
