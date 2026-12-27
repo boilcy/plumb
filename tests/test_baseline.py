@@ -240,3 +240,51 @@ def test_empty_violation_baseline_defaults() -> None:
     empty = ViolationBaseline()
     assert empty.schema_version == BASELINE_SCHEMA_VERSION
     assert empty.entries == ()
+
+
+def test_apply_baseline_scopes_resolved_entries_to_active_codes(tmp_path: Path) -> None:
+    d_e1 = Diagnostic(code="E001", path="src/a.py", message="issue 1", line=1)
+    d_e2 = Diagnostic(code="E002", path="src/b.py", message="issue 2", line=1)
+    baseline = baseline_from_diagnostics([d_e1, d_e2])
+
+    # Filtering to E001 when E001 is still present must NOT report E002 as resolved.
+    new_diags, frozen_diags, resolved = apply_baseline([d_e1], baseline, active_codes=["E001"])
+    assert new_diags == ()
+    assert frozen_diags == (d_e1,)
+    assert resolved == ()
+
+    # Filtering to E001 when E001 is fixed reports only E001 as resolved, not E002.
+    new_diags, frozen_diags, resolved = apply_baseline([], baseline, active_codes=["E001"])
+    assert new_diags == ()
+    assert frozen_diags == ()
+    assert [(e.code, e.path) for e in resolved] == [("E001", "src/a.py")]
+
+    # End-to-end through PlumbEngine.run with only_codes and only_ids.
+    root = make_repo(tmp_path, {"src/a.py": "bad\n", "src/b.py": "bad\n"})
+
+    @extractor("test.raw", version="1", suffixes=(".py",))
+    def raw_ext(entry: FileEntry, _inv: Inventory) -> str:
+        return entry.read_text()
+
+    @file_rule("r.e1", code="E001", extractor_id="test.raw", include_globs=("src/a.py",))
+    def r_e1(entry: FileEntry, _text: str, _store: FactStore) -> list[Diagnostic]:
+        return [Diagnostic("E001", entry.rel_path, "issue 1", line=1)]
+
+    @file_rule("r.e2", code="E002", extractor_id="test.raw", include_globs=("src/b.py",))
+    def r_e2(entry: FileEntry, _text: str, _store: FactStore) -> list[Diagnostic]:
+        return [Diagnostic("E002", entry.rel_path, "issue 2", line=1)]
+
+    engine = PlumbEngine()
+    engine.register_extractor(raw_ext)
+    engine.register_rule(r_e1)
+    engine.register_rule(r_e2)
+
+    res_filtered = engine.run(root, baseline=baseline, only_codes=["E001"])
+    assert res_filtered.ok
+    assert len(res_filtered.frozen) == 1
+    assert res_filtered.resolved_baseline == ()
+
+    res_by_id = engine.run(root, baseline=baseline, only_ids=["r.e2"])
+    assert res_by_id.ok
+    assert len(res_by_id.frozen) == 1
+    assert res_by_id.resolved_baseline == ()

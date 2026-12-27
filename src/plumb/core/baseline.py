@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -153,12 +153,16 @@ def save_baseline(baseline: ViolationBaseline, path: Path) -> None:
 def apply_baseline(
     diagnostics: Sequence[Diagnostic],
     baseline: ViolationBaseline,
+    *,
+    active_codes: Iterable[str] | None = None,
 ) -> tuple[tuple[Diagnostic, ...], tuple[Diagnostic, ...], tuple[BaselineEntry, ...]]:
     """Partition diagnostics against a baseline using multiset matching.
 
     Returns ``(new_diagnostics, frozen_diagnostics, resolved_entries)`` where each baseline entry
-    is matched at most once by ``(code, path, fingerprint)``.
+    is matched at most once by ``(code, path, fingerprint)``. When ``active_codes`` is provided,
+    only unmatched baseline entries whose code is in ``active_codes`` are reported as resolved.
     """
+    active_code_set = frozenset(active_codes) if active_codes is not None else None
     remaining_by_key: dict[tuple[str, str, str], deque[int]] = {}
     for idx, entry in enumerate(baseline.entries):
         key = (entry.code, entry.path, entry.fingerprint)
@@ -178,6 +182,8 @@ def apply_baseline(
             new_diags.append(diag)
 
     resolved_entries = tuple(
-        entry for idx, entry in enumerate(baseline.entries) if idx not in matched_indices
+        entry
+        for idx, entry in enumerate(baseline.entries)
+        if idx not in matched_indices and (active_code_set is None or entry.code in active_code_set)
     )
     return tuple(new_diags), tuple(frozen_diags), resolved_entries

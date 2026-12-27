@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from plumb.core.engine import (
+    DEAD_RULE_CODE,
     UNUSED_SUPPRESSION_CODE,
     FactStore,
     PlumbConfigError,
@@ -30,6 +31,30 @@ def test_match_posix_glob_handles_double_star() -> None:
     assert not match_posix_glob("tools/bar.py", "packages/**/*.py")
     assert match_posix_glob("tasks/grape_pluck/pyproject.toml", "tasks/*/pyproject.toml")
     assert not match_posix_glob("tasks/grape_pluck/eval/pyproject.toml", "tasks/*/pyproject.toml")
+
+
+def test_match_posix_glob_edge_cases() -> None:
+    # Trailing /** matches descendants only, never a plain file of the same name.
+    assert not match_posix_glob("foo", "foo/**")
+    assert not match_posix_glob("foobar", "foo/**")
+    assert match_posix_glob("src/a.py", "src/**")
+    assert match_posix_glob("src/a/b.py", "src/**")
+
+    # Negated character classes must not cross '/'.
+    assert not match_posix_glob("x/y", "x[!a]y")
+    assert not match_posix_glob("x/y", "x[^a]y")
+    assert match_posix_glob("xby", "x[!a]y")
+    assert not match_posix_glob("xay", "x[!a]y")
+    assert match_posix_glob("5", "[!-a]")
+    assert not match_posix_glob("-", "[!-a]")
+    assert match_posix_glob("b", "[!]a]")
+    assert not match_posix_glob("]", "[!]a]")
+
+    # Backslash inside character class must not crash regex compilation.
+    assert not match_posix_glob("a", "[\\]")
+    assert match_posix_glob("\\", "[\\]")
+    assert match_posix_glob("a", "[!\\]")
+    assert not match_posix_glob("/", "[!\\]")
 
 
 def test_scanner_excludes_default_dirs_and_sorts_deterministically(tmp_path: Path) -> None:
@@ -132,3 +157,124 @@ def test_inventory_sparse_roots_checkout_check(tmp_path: Path) -> None:
     assert inv.is_checked_out("shared/a.xml")
     assert inv.is_checked_out("tasks/t1/scene.yaml")
     assert not inv.is_checked_out("tasks/t2/scene.yaml")
+
+
+def test_derived_cache_hit_replays_inspected_files_for_audit_rules(tmp_path: Path) -> None:
+    root = make_repo(
+        tmp_path,
+        {
+            "src/a.py": "x = 1\n",
+            "src/b.py": "y = 2\n",
+            "docs/readme.md": "# hi\n",
+        },
+    )
+
+    @extractor("demo.text", version="1")
+    def text_ext(entry: FileEntry, _inv: Inventory) -> str:
+        return entry.read_text()
+
+    @derived("demo.py_texts", requires=("demo.text",))
+    def py_texts(store: FactStore) -> dict[str, str]:
+        return {e.rel_path: val for e, val in store.facts("demo.text", suffixes=(".py",))}
+
+    @derived("demo.all_texts", requires=("demo.py_texts", "demo.text"))
+    def all_texts(store: FactStore) -> dict[str, str]:
+        merged = dict(store.derived("demo.py_texts"))
+        for e, val in store.facts("demo.text", suffixes=(".md",)):
+            merged[e.rel_path] = val
+        return merged
+
+    @repo_rule("r.first", code="D001", requires=("demo.all_texts",))
+    def first_rule(store: FactStore) -> list[Diagnostic]:
+        assert len(store.derived("demo.all_texts")) == 3
+        return []
+
+    @repo_rule("r.second", code="D002", requires=("demo.all_texts",))
+    def second_rule(store: FactStore) -> list[Diagnostic]:
+        assert len(store.derived("demo.all_texts")) == 3
+        return []
+
+    @repo_rule("r.child_only", code="D003", requires=("demo.py_texts",))
+    def child_only_rule(store: FactStore) -> list[Diagnostic]:
+        assert len(store.derived("demo.py_texts")) == 2
+        return []
+
+    result = run_rules(
+        root,
+        [first_rule, second_rule, child_only_rule],
+        extractors=[text_ext],
+        derived_predicates=[py_texts, all_texts],
+        audit_rules=True,
+    )
+    assert result.ok
+    assert [d for d in result.diagnostics if d.code == DEAD_RULE_CODE] == []
+    stats = {s.rule_id: s for s in result.rule_stats}
+    assert stats["r.first"].files_inspected == 3
+    assert stats["r.second"].files_inspected == 3
+    # Child derived predicate must only record its own read-set (2 .py files), not parent's .md.
+    assert stats["r.child_only"].files_inspected == 2
+
+
+def test_strict_suppressions_scoped_under_only_codes_and_only_ids(tmp_path: Path) -> None:
+    root = make_repo(tmp_path, {"src/a.py": "ok\n"})
+
+    @repo_rule("r.one", code="E001")
+    def rule_one(store: FactStore) -> list[Diagnostic]:
+        store.iter_files()
+        return []
+
+    @repo_rule("r.two", code="E002")
+    def rule_two(store: FactStore) -> list[Diagnostic]:
+        store.iter_files()
+        return []
+
+    sups = [
+        Suppression(code="E001", path_glob="src/stale1.py", reason="stale E001"),
+        Suppression(code="E002", path_glob="src/stale2.py", reason="stale E002"),
+        Suppression(code="*", path_glob="src/stale_any.py", reason="stale wildcard"),
+    ]
+
+    by_code = run_rules(
+        root,
+        [rule_one, rule_two],
+        suppressions=sups,
+        strict_suppressions=True,
+        only_codes=["E001"],
+    )
+    assert {s.code for s in by_code.unused_suppressions} == {"E001", "*"}
+    assert_diagnostics(
+        by_code,
+        [
+            (UNUSED_SUPPRESSION_CODE, "src/stale1.py", "'E001'"),
+            (UNUSED_SUPPRESSION_CODE, "src/stale_any.py", "'*'"),
+        ],
+    )
+
+    by_id = run_rules(
+        root,
+        [rule_one, rule_two],
+        suppressions=sups,
+        strict_suppressions=True,
+        only_ids=["r.two"],
+    )
+    assert {s.code for s in by_id.unused_suppressions} == {"E002", "*"}
+    assert_diagnostics(
+        by_id,
+        [
+            (UNUSED_SUPPRESSION_CODE, "src/stale2.py", "'E002'"),
+            (UNUSED_SUPPRESSION_CODE, "src/stale_any.py", "'*'"),
+        ],
+    )
+
+
+def test_rule_execution_exception_wrapped_in_config_error(tmp_path: Path) -> None:
+    root = make_repo(tmp_path, {"src/a.py": "x = 1\n"})
+
+    @repo_rule("plugin.boom", code="BOOM001")
+    def broken_rule(_store: FactStore) -> list[Diagnostic]:
+        raise RuntimeError("unexpected crash")
+
+    with pytest.raises(
+        PlumbConfigError, match=r"Rule 'plugin\.boom' \(BOOM001\) failed: unexpected crash"
+    ):
+        run_rules(root, [broken_rule])

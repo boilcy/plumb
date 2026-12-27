@@ -84,19 +84,28 @@ def _compile_posix_glob(pattern: str) -> re.Pattern[str]:
                 i += 1
             else:
                 inner = pattern[i + 1 : j]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                out.append(f"[{inner}]")
+                negated = inner.startswith(("!", "^"))
+                body = inner[1:] if negated else inner
+                body = body.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+                if negated:
+                    if body.startswith("-"):
+                        body = "\\" + body
+                    out.append(f"[^/{body}]")
+                else:
+                    out.append(f"[{body}]")
                 i = j + 1
         else:
             if ch == "/" and pattern[i : i + 3] == "/**" and i + 3 == n:
-                out.append("(?:/.*)?")
+                out.append("/.+")
                 i += 3
             else:
                 out.append(re.escape(ch))
                 i += 1
     out.append("$")
-    return re.compile("".join(out))
+    try:
+        return re.compile("".join(out))
+    except re.error as exc:
+        raise PlumbConfigError(f"Invalid glob pattern {pattern!r}: {exc}") from exc
 
 
 def match_posix_glob(rel_path: str, pattern: str) -> bool:

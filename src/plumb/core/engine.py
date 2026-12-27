@@ -44,8 +44,23 @@ class FactStore:
         self._derived = dict(derived_map)
         self._fact_cache: dict[tuple[str, str], Any] = {}
         self._derived_cache: dict[str, Any] = {}
+        self._derived_inspected: dict[str, frozenset[str]] = {}
+        self._derived_frames: list[set[str]] = []
         self._resolving_derived: list[str] = []
         self._inspected_files: set[str] = set()
+
+    def _track_inspected(self, rel_path: str) -> None:
+        self._inspected_files.add(rel_path)
+        if self._derived_frames:
+            self._derived_frames[-1].add(rel_path)
+
+    def _track_inspected_many(self, rel_paths: Iterable[str]) -> None:
+        paths = tuple(rel_paths)
+        if not paths:
+            return
+        self._inspected_files.update(paths)
+        if self._derived_frames:
+            self._derived_frames[-1].update(paths)
 
     def reset_inspected_files(self) -> None:
         """Reset per-rule inspected file tracking before executing a rule."""
@@ -53,7 +68,7 @@ class FactStore:
 
     def record_inspected(self, rel_path: str) -> None:
         """Record that the active rule inspected rel_path."""
-        self._inspected_files.add(rel_path.strip("/"))
+        self._track_inspected(rel_path.strip("/"))
 
     def inspected_file_count(self) -> int:
         """Return count of distinct files inspected by the active rule."""
@@ -74,13 +89,12 @@ class FactStore:
             exclude_globs=exclude_globs,
             under=under,
         )
-        for entry in entries:
-            self._inspected_files.add(entry.rel_path)
+        self._track_inspected_many(entry.rel_path for entry in entries)
         return entries
 
     def fact(self, extractor_id: str, rel_path: str) -> Any:
         norm = rel_path.strip("/")
-        self._inspected_files.add(norm)
+        self._track_inspected(norm)
         key = (extractor_id, norm)
         if key in self._fact_cache:
             return self._fact_cache[key]
@@ -117,6 +131,7 @@ class FactStore:
 
     def derived(self, derived_id: str) -> Any:
         if derived_id in self._derived_cache:
+            self._track_inspected_many(self._derived_inspected.get(derived_id, ()))
             return self._derived_cache[derived_id]
         desc = self._derived.get(derived_id)
         if desc is None:
@@ -125,10 +140,16 @@ class FactStore:
             cycle = " -> ".join([*self._resolving_derived, derived_id])
             raise PlumbConfigError(f"Cyclic derived dependency: {cycle}")
         self._resolving_derived.append(derived_id)
+        frame: set[str] = set()
+        self._derived_frames.append(frame)
         try:
             value = desc.fn(self)
         finally:
+            self._derived_frames.pop()
             self._resolving_derived.pop()
+            if self._derived_frames:
+                self._derived_frames[-1].update(frame)
+        self._derived_inspected[derived_id] = frozenset(frame)
         self._derived_cache[derived_id] = value
         return value
 
@@ -265,7 +286,12 @@ class PlumbEngine:
         rule_stats: list[RuleStats] = []
         for rule in active_rules:
             store.reset_inspected_files()
-            emitted = list(rule.fn(store))
+            try:
+                emitted = list(rule.fn(store))
+            except PlumbConfigError:
+                raise
+            except Exception as exc:
+                raise PlumbConfigError(f"Rule {rule.id!r} ({rule.code}) failed: {exc}") from exc
             rule_stats.append(
                 RuleStats(
                     rule_id=rule.id,
@@ -289,6 +315,9 @@ class PlumbEngine:
                     )
                 )
 
+        is_filtered = code_filter is not None or id_filter is not None
+        active_codes = frozenset(rule.code for rule in active_rules)
+
         active_diags: list[Diagnostic] = []
         suppressed_diags: list[Diagnostic] = []
         used_suppressions: set[int] = set()
@@ -305,7 +334,12 @@ class PlumbEngine:
             else:
                 active_diags.append(diag)
 
-        unused = tuple(sup for idx, sup in enumerate(suppressions) if idx not in used_suppressions)
+        unused = tuple(
+            sup
+            for idx, sup in enumerate(suppressions)
+            if idx not in used_suppressions
+            and (not is_filtered or sup.code == "*" or sup.code in active_codes)
+        )
         if strict_suppressions:
             for sup in unused:
                 active_diags.append(
@@ -325,7 +359,11 @@ class PlumbEngine:
         if baseline is not None:
             from plumb.core.baseline import apply_baseline
 
-            new_diags, frozen_diags, resolved_entries = apply_baseline(active_diags, baseline)
+            new_diags, frozen_diags, resolved_entries = apply_baseline(
+                active_diags,
+                baseline,
+                active_codes=active_codes if is_filtered else None,
+            )
             active_diags = list(new_diags)
 
         if audit_rules:
