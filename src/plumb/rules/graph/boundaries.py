@@ -10,25 +10,25 @@ from plumb.core.glob import PlumbConfigError
 from plumb.core.graph import (
     Edge,
     GraphSource,
-    RelationGraph,
     find_cycles,
-    project_graph,
+    internal_adjacency,
+    is_internal_edge,
     shortest_path,
 )
 from plumb.core.model import Diagnostic, FactReader, Rule
-from plumb.rules._common import (
-    make_rule,
-    pop_meta,
-    pop_scope,
+from plumb.core.validate import (
     require_bool,
+    require_choice,
     require_int,
+    require_str,
     require_str_list,
 )
+from plumb.rules._common import make_rule, pop_meta, pop_scope
 from plumb.rules.graph._resolve import (
     compile_matchers,
+    edge_matched_targets,
     edge_primary_match,
     edge_symbols,
-    is_internal_edge,
     match_any,
     node_primary_file,
     resolve_graph_source,
@@ -73,60 +73,62 @@ def make_graph_forbid_rule(
         def err(p: str, msg: str, sub: str, ln: int | None = None, col: int | None = None) -> None:
             diags.append(Diagnostic(code, p, msg, ln, col, subject=sub))
 
-        for e in graph.edges:
-            if is_internal_edge(e, graph) and e.dst != e.src:
-                adj.setdefault(e.src, set()).add(e.dst)
-            hit = edge_primary_match(e, to_m) if to_m else None
-            hit_ok = bool(hit and edge_primary_match(e, allow_m))
-            bad_syms = (
-                [s for s in edge_symbols(e) if match_any(s, to_m) and not match_any(s, allow_m)]
-                if (to_m and hit is None)
-                else []
-            )
-            if hit and not hit_ok:
-                forb_ext.setdefault(e.src, hit)
-            elif bad_syms:
-                forb_ext.setdefault(e.src, bad_syms[0])
-            if from_m and not match_any(e.src, from_m):
+        for edge in graph.edges:
+            if is_internal_edge(edge, graph) and edge.dst != edge.src:
+                adj.setdefault(edge.src, set()).add(edge.dst)
+            is_sym_hit, hits = edge_matched_targets(edge, to_m, allow_m) if to_m else (False, [])
+            if hits:
+                forb_ext.setdefault(edge.src, hits[0])
+            if from_m and not match_any(edge.src, from_m):
                 continue
 
             flagged = False
-            if hit and not hit_ok:
+            if hits:
                 flagged = True
-                direct_srcs.add(e.src)
-                err(
-                    e.path,
-                    f"forbidden dependency {e.src!r} -> {hit!r}",
-                    f"{e.src}->{hit}",
-                    e.line,
-                    e.column,
-                )
-            elif bad_syms:
-                flagged = True
-                direct_srcs.add(e.src)
-                for sym in bad_syms:
+                direct_srcs.add(edge.src)
+                label = "forbidden symbol dependency" if is_sym_hit else "forbidden dependency"
+                for target in hits:
                     err(
-                        e.path,
-                        f"forbidden symbol dependency {e.src!r} -> {sym!r}",
-                        f"{e.src}->{sym}",
-                        e.line,
-                        e.column,
+                        edge.path,
+                        f"{label} {edge.src!r} -> {target!r}",
+                        f"{edge.src}->{target}",
+                        edge.line,
+                        edge.column,
                     )
 
             if only_m and not flagged:
-                ok = (
-                    (ok_std and e.attrs.get("stdlib") is True)
-                    or edge_primary_match(e, only_m)
-                    or edge_primary_match(e, allow_m)
+                syms = edge_symbols(edge)
+                primary_ok = (
+                    (ok_std and edge.attrs.get("stdlib") is True)
+                    or edge_primary_match(edge, only_m) is not None
+                    or edge_primary_match(edge, allow_m) is not None
                 )
-                if not ok:
-                    msg = f"dependency {e.dst!r} from {e.src!r} is not in allow_only"
-                    err(e.path, msg, f"{e.src}->{e.dst}", e.line, e.column)
+                if not primary_ok:
+                    if syms:
+                        disallowed = [
+                            s
+                            for s in syms
+                            if not match_any(s, only_m) and not match_any(s, allow_m)
+                        ]
+                        if not disallowed:
+                            continue
+                        if len(disallowed) < len(syms):
+                            for sym in disallowed:
+                                err(
+                                    edge.path,
+                                    f"dependency {sym!r} from {edge.src!r} is not in allow_only",
+                                    f"{edge.src}->{sym}",
+                                    edge.line,
+                                    edge.column,
+                                )
+                            continue
+                    msg = f"dependency {edge.dst!r} from {edge.src!r} is not in allow_only"
+                    err(edge.path, msg, f"{edge.src}->{edge.dst}", edge.line, edge.column)
 
         if is_trans and to_m:
 
-            def is_forb(n: str) -> bool:
-                return (match_any(n, to_m) and not match_any(n, allow_m)) or n in forb_ext
+            def is_forb(node: str) -> bool:
+                return (match_any(node, to_m) and not match_any(node, allow_m)) or node in forb_ext
 
             for src in sorted(graph.nodes):
                 if (
@@ -135,13 +137,13 @@ def make_graph_forbid_rule(
                     or not (starts := adj.get(src))
                 ):
                     continue
-                if (w := shortest_path(adj, starts, is_forb)) is None:
+                if (witness := shortest_path(adj, starts, is_forb)) is None:
                     continue
-                end = w[-1]
+                end = witness[-1]
                 if match_any(end, to_m) and not match_any(end, allow_m):
-                    tgt, chain = end, " -> ".join((src, *w))
+                    tgt, chain = end, " -> ".join((src, *witness))
                 else:
-                    tgt, chain = forb_ext[end], " -> ".join((src, *w, forb_ext[end]))
+                    tgt, chain = forb_ext[end], " -> ".join((src, *witness, forb_ext[end]))
                 err(
                     node_primary_file(graph, src),
                     f"transitive forbidden dependency: {chain}",
@@ -156,12 +158,12 @@ def make_graph_forbid_rule(
     )
 
 
-def _private_owner(target: str, pfx: str) -> tuple[str, str] | None:
-    sep = "/" if "/" in target else "."
+def _private_owner(target: str, prefix: str, *, source: str) -> tuple[str, str] | None:
+    sep = "." if source == "python" else "/"
     parts = target.split(sep)
     for i, part in enumerate(parts):
         stem = PurePosixPath(part).stem if sep == "/" else part
-        if stem.startswith(pfx) and not (stem.startswith("__") and stem.endswith("__")):
+        if stem.startswith(prefix) and not (stem.startswith("__") and stem.endswith("__")):
             return sep.join(parts[:i]), sep
     return None
 
@@ -186,8 +188,7 @@ def make_graph_protected_rule(
         require_str_list(allowed_importers, "allowed_importers"), param_name="allowed_importers"
     )
     priv = require_bool(private_modules, "private_modules")
-    if not isinstance(private_prefix, str) or not private_prefix:
-        raise PlumbConfigError("Parameter 'private_prefix' must be a non-empty string")
+    priv_pfx = require_str(private_prefix, "private_prefix")
     if not tgt_m and not priv:
         raise PlumbConfigError("graph.protected requires 'targets' or private_modules = true")
 
@@ -195,41 +196,45 @@ def make_graph_protected_rule(
         graph = store.query(gs.query, gparams)
         diags: list[Diagnostic] = []
 
-        def err(e: Edge, msg: str, tgt: str) -> None:
-            diags.append(Diagnostic(code, e.path, msg, e.line, e.column, subject=f"{e.src}->{tgt}"))
+        def err(edge: Edge, msg: str, tgt: str) -> None:
+            diags.append(
+                Diagnostic(
+                    code, edge.path, msg, edge.line, edge.column, subject=f"{edge.src}->{tgt}"
+                )
+            )
 
-        for e in graph.edges:
-            if e.src == e.dst:
+        for edge in graph.edges:
+            if edge.src == edge.dst:
                 continue
             if tgt_m:
-                if (hit := edge_primary_match(e, tgt_m)) is not None:
-                    if not match_any(e.src, ok_m):
-                        err(
-                            e,
-                            f"unauthorized dependency on protected target {hit!r} from {e.src!r}",
-                            hit,
-                        )
-                    continue
-                for sym in edge_symbols(e):
-                    if match_any(sym, tgt_m) and not match_any(e.src, ok_m):
-                        err(
-                            e,
-                            f"unauthorized dependency on protected target {sym!r} from {e.src!r}",
-                            sym,
-                        )
+                is_sym_hit, hits = edge_matched_targets(edge, tgt_m)
+                if hits:
+                    if not match_any(edge.src, ok_m):
+                        for hit in hits:
+                            err(
+                                edge,
+                                f"unauthorized dependency on protected target {hit!r} from {edge.src!r}",
+                                hit,
+                            )
+                    if not is_sym_hit:
+                        continue
             if (
                 priv
-                and is_internal_edge(e, graph)
-                and (owner := _private_owner(e.dst, private_prefix))
+                and is_internal_edge(edge, graph)
+                and (owner := _private_owner(edge.dst, priv_pfx, source=graph.source))
             ):
                 parent, sep = owner
                 same_pkg = (
-                    (e.src == parent or e.src.startswith(f"{parent}{sep}"))
+                    (edge.src == parent or edge.src.startswith(f"{parent}{sep}"))
                     if parent
-                    else (sep not in e.src)
+                    else (sep not in edge.src)
                 )
-                if not same_pkg and not match_any(e.src, ok_m):
-                    err(e, f"external import of private module {e.dst!r} from {e.src!r}", e.dst)
+                if not same_pkg and not match_any(edge.src, ok_m):
+                    err(
+                        edge,
+                        f"external import of private module {edge.dst!r} from {edge.src!r}",
+                        edge.dst,
+                    )
         return diags
 
     desc = f"Guard incoming edges on protected {source!r} targets."
@@ -252,39 +257,30 @@ def make_graph_acyclic_rule(
     """Enforce acyclicity on internal edges at module, subpackage, package, or custom depth."""
     scope, meta = pop_scope(kw), pop_meta(kw)
     gs, gparams = resolve_graph_source(graph_sources, source, kw, scope)
-    if granularity not in _GRANULARITIES:
-        raise PlumbConfigError(f"Invalid granularity {granularity!r} (expected {_GRANULARITIES})")
+    gran = require_choice(granularity, "granularity", _GRANULARITIES)
     eff_d = require_int(depth, "depth", minimum=1) if depth is not None else None
     limit = require_int(max_cycles, "max_cycles", minimum=1)
-    coarse = eff_d is not None or granularity != "module"
-    p_depth = eff_d if eff_d is not None else (1 if granularity == "package" else 2)
-
-    def node_map(node: str) -> str:
-        sep = "/" if "/" in node else "."
-        return sep.join(node.split(sep)[:p_depth])
+    coarse = eff_d is not None or gran != "module"
+    p_depth = eff_d if eff_d is not None else (1 if gran == "package" else 2)
 
     def check(store: FactReader) -> list[Diagnostic]:
         graph = store.query(gs.query, gparams)
-        internal = tuple(e for e in graph.edges if is_internal_edge(e, graph))
-        if coarse:
-            sub = RelationGraph(graph.source, graph.nodes, graph.node_files, internal)
-            adj, witnesses = project_graph(sub, node_map)
-        else:
-            adj: dict[str, set[str]] = {n: set() for n in graph.nodes}
-            witnesses: dict[tuple[str, str], Edge] = {}
-            for e in internal:
-                adj.setdefault(e.src, set()).add(e.dst)
-                witnesses.setdefault((e.src, e.dst), e)
-
+        adj, witnesses = internal_adjacency(
+            graph, depth=p_depth if coarse else None, drop_self=True
+        )
         diags: list[Diagnostic] = []
         for cycle in find_cycles(adj, max_cycles=limit):
-            w = witnesses.get((cycle[0], cycle[1]))
-            path = w.path if w else node_primary_file(graph, cycle[0])
-            extra = f" (e.g. {w.src} -> {w.dst})" if (coarse and w) else ""
+            witness = witnesses.get((cycle[0], cycle[1]))
+            path = witness.path if witness else node_primary_file(graph, cycle[0])
+            extra = f" (e.g. {witness.src} -> {witness.dst})" if (coarse and witness) else ""
             msg = f"dependency cycle: {' -> '.join(cycle)}{extra}"
             diags.append(
                 Diagnostic(
-                    code, path, msg, w.line if w else None, subject=f"cycle:{'->'.join(cycle)}"
+                    code,
+                    path,
+                    msg,
+                    witness.line if witness else None,
+                    subject=f"cycle:{'->'.join(cycle)}",
                 )
             )
         return diags

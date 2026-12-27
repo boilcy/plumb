@@ -2,27 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError, match_posix_glob, normalize_rel_path
-from plumb.core.model import Diagnostic, Extractor, FactReader, Rule
-from plumb.facts.structured import JSON_DOC, TOML_DOC, YAML_DOC, StructuredDocFact
-from plumb.rules._common import make_rule, pop_scope, require_bool
-
-_EXTS: dict[str, Extractor[StructuredDocFact]] = {
-    ".toml": TOML_DOC,
-    ".json": JSON_DOC,
-    ".yaml": YAML_DOC,
-    ".yml": YAML_DOC,
-}
-
-
-def _walk(data: Any, key: str) -> Any:
-    for p in key.split("."):
-        data = data[p] if isinstance(data, Mapping) and p in data else None
-    return data
+from plumb.core.glob import (
+    PlumbConfigError,
+    has_glob_meta,
+    is_under_path,
+    match_posix_glob,
+    normalize_rel_path,
+)
+from plumb.core.model import Diagnostic, FactReader, Rule
+from plumb.core.validate import require_bool, require_str
+from plumb.facts.structured import STRUCTURED_BY_SUFFIX, lookup_dotted
+from plumb.rules._common import make_rule, pop_scope
 
 
 def _globs(val: Any) -> tuple[str, ...] | None:
@@ -35,11 +28,7 @@ def _matches(rel: str, raw: str) -> bool:
     pat = normalize_rel_path(raw)
     if not pat:
         return True
-    return (
-        match_posix_glob(rel, pat)
-        if any(c in pat for c in "*?[")
-        else (rel == pat or rel.startswith(f"{pat}/"))
-    )
+    return match_posix_glob(rel, pat) if has_glob_meta(pat) else is_under_path(rel, pat)
 
 
 def make_config_glob_coverage_rule(
@@ -54,76 +43,68 @@ def make_config_glob_coverage_rule(
 ) -> Rule:
     """Verify every scoped repo file is covered by globs in config_path[include_key]."""
     scope = pop_scope(kw)
-    if (
-        not isinstance(config_path, str)
-        or not config_path.strip()
-        or not isinstance(include_key, str)
-        or not include_key.strip()
-    ):
-        raise PlumbConfigError(
-            "config.glob_coverage requires non-empty 'config_path' and 'include_key'"
-        )
-    if exclude_key is not None and (not isinstance(exclude_key, str) or not exclude_key.strip()):
-        raise PlumbConfigError("Parameter 'exclude_key' must be a non-empty string")
+    valid_cfg = require_str(config_path, "config_path")
+    valid_inc = require_str(include_key, "include_key")
+    valid_exc = require_str(exclude_key, "exclude_key") if exclude_key is not None else None
     chk_stale = require_bool(check_stale_globs, "check_stale_globs")
-    norm_cfg = normalize_rel_path(config_path)
-    if (ext := _EXTS.get(PurePosixPath(norm_cfg).suffix.lower())) is None:
+    norm_cfg = normalize_rel_path(valid_cfg)
+    if (ext := STRUCTURED_BY_SUFFIX.get(PurePosixPath(norm_cfg).suffix.lower())) is None:
         raise PlumbConfigError(
-            f"Unsupported config_path suffix for {config_path!r} (expected .toml/.json/.yaml/.yml)"
+            f"Unsupported config_path suffix for {valid_cfg!r} (expected .toml/.json/.yaml/.yml)"
         )
 
     def check(store: FactReader) -> list[Diagnostic]:
+        def fail(path: str, msg: str, sub: str) -> Diagnostic:
+            return Diagnostic(code, path, msg, subject=sub)
+
         if store.inventory.get(norm_cfg) is None:
             return [
-                Diagnostic(
-                    code,
-                    norm_cfg,
-                    f"config file not found: {norm_cfg}",
-                    subject=f"missing_config:{norm_cfg}",
-                )
+                fail(norm_cfg, f"config file not found: {norm_cfg}", f"missing_config:{norm_cfg}")
             ]
         doc = store.fact(ext, norm_cfg)
         if doc.error is not None:
             return [
-                Diagnostic(
-                    code,
+                fail(
                     norm_cfg,
                     f"failed to parse {norm_cfg}: {doc.error}",
-                    subject=f"invalid_config:{norm_cfg}",
+                    f"invalid_config:{norm_cfg}",
                 )
             ]
-        if (inc := _globs(_walk(doc.data, include_key))) is None:
+        found_inc, raw_inc = lookup_dotted(doc.data, valid_inc)
+        if not found_inc or (inc := _globs(raw_inc)) is None:
             return [
-                Diagnostic(
-                    code,
+                fail(
                     norm_cfg,
-                    f"key {include_key!r} in {norm_cfg} is missing or not str/list[str]",
-                    subject=f"missing_key:{norm_cfg}:{include_key}",
+                    f"key {valid_inc!r} in {norm_cfg} is missing or not str/list[str]",
+                    f"missing_key:{norm_cfg}:{valid_inc}",
                 )
             ]
-        exc = (_globs(_walk(doc.data, exclude_key)) or ()) if exclude_key is not None else ()
-        matched, diags = set(), []
-        for e in store.iter_files(scope):
-            hits = [p for p in inc if _matches(e.rel_path, p)]
+        exc: tuple[str, ...] = ()
+        if valid_exc is not None:
+            found_exc, raw_exc = lookup_dotted(doc.data, valid_exc)
+            if found_exc:
+                exc = _globs(raw_exc) or ()
+        matched: set[str] = set()
+        diags: list[Diagnostic] = []
+        for entry in store.iter_files(scope):
+            hits = [p for p in inc if _matches(entry.rel_path, p)]
             matched.update(hits)
-            if not hits or any(_matches(e.rel_path, p) for p in exc):
+            if not hits or any(_matches(entry.rel_path, p) for p in exc):
                 diags.append(
-                    Diagnostic(
-                        code,
-                        e.rel_path,
-                        f"file {e.rel_path!r} is not covered by {norm_cfg} [{include_key}]",
-                        subject=f"uncovered:{e.rel_path}",
+                    fail(
+                        entry.rel_path,
+                        f"file {entry.rel_path!r} is not covered by {norm_cfg} [{valid_inc}]",
+                        f"uncovered:{entry.rel_path}",
                     )
                 )
         if chk_stale:
-            for p in inc:
-                if p not in matched:
+            for pat in inc:
+                if pat not in matched:
                     diags.append(
-                        Diagnostic(
-                            code,
+                        fail(
                             norm_cfg,
-                            f"stale glob {p!r} in {norm_cfg} [{include_key}] matched 0 files",
-                            subject=f"stale_glob:{p}",
+                            f"stale glob {pat!r} in {norm_cfg} [{valid_inc}] matched 0 files",
+                            f"stale_glob:{pat}",
                         )
                     )
         return diags
@@ -131,7 +112,7 @@ def make_config_glob_coverage_rule(
     return make_rule(
         id,
         code,
-        f"Verify scoped files are covered by {norm_cfg} [{include_key}].",
+        f"Verify scoped files are covered by {norm_cfg} [{valid_inc}].",
         (ext.id,),
         check,
         kw,

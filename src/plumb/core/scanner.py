@@ -57,28 +57,27 @@ class ScanDecision:
     trace: tuple[str, ...]
 
 
-def detect_sparse_roots(repo_root: Path) -> tuple[str, ...]:
-    """Return active git cone-mode sparse-checkout roots, or () for full checkouts."""
-    if not (repo_root / ".git").exists():
-        return ()
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
     try:
-        cfg = subprocess.run(
-            ["git", "-C", str(repo_root), "config", "--bool", "core.sparseCheckout"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if cfg.returncode != 0 or cfg.stdout.strip().lower() != "true":
-            return ()
-        ls = subprocess.run(
-            ["git", "-C", str(repo_root), "sparse-checkout", "list"],
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
             check=False,
             capture_output=True,
             text=True,
         )
     except OSError:
+        return None
+
+
+def detect_sparse_roots(repo_root: Path) -> tuple[str, ...]:
+    """Return active git cone-mode sparse-checkout roots, or () for full checkouts."""
+    if not (repo_root / ".git").exists():
         return ()
-    if ls.returncode != 0:
+    cfg = _git(repo_root, "config", "--bool", "core.sparseCheckout")
+    if cfg is None or cfg.returncode != 0 or cfg.stdout.strip().lower() != "true":
+        return ()
+    ls = _git(repo_root, "sparse-checkout", "list")
+    if ls is None or ls.returncode != 0:
         return ()
     return tuple(sorted(normalize_rel_path(ln) for ln in ls.stdout.splitlines() if ln.strip()))
 
@@ -151,7 +150,9 @@ def scan_repo(repo_root: Path, options: ScanOptions = ScanOptions()) -> Inventor
     defs, cfgs = _init_rules(options)
     nxt, entries, dirs = [_GI_ORDER], [], set()
 
-    def walk(rel_d: str, abs_d: Path, pfx: list[IgnoreRule], p_ign: IgnoreRule | None) -> bool:
+    def walk(
+        rel_d: str, abs_d: Path, pfx: list[IgnoreRule], parent_ignored: IgnoreRule | None
+    ) -> bool:
         extra = _dir_ignores(root, abs_d, rel_d, options, nxt)
         cur = [*pfx, *extra] if extra else pfx
         active = [*cur, *cfgs] if cfgs else cur
@@ -168,7 +169,7 @@ def scan_repo(repo_root: Path, options: ScanOptions = ScanOptions()) -> Inventor
             except OSError:
                 continue
             if is_dir_nf:
-                ign, win, _ = evaluate_rules(active, crel, is_dir=True, inherited=p_ign)
+                ign, win, _ = evaluate_rules(active, crel, is_dir=True, inherited=parent_ignored)
                 if not ign:
                     dirs.add(crel)
                     has_file = walk(crel, Path(de.path), cur, None) or has_file
@@ -177,7 +178,7 @@ def scan_repo(repo_root: Path, options: ScanOptions = ScanOptions()) -> Inventor
                         dirs.add(crel)
                         has_file = True
             elif not (is_sym and is_dir_f):
-                ign, _, _ = evaluate_rules(active, crel, is_dir=False, inherited=p_ign)
+                ign, _, _ = evaluate_rules(active, crel, is_dir=False, inherited=parent_ignored)
                 if ign:
                     continue
                 af = Path(de.path)
@@ -209,28 +210,32 @@ def explain_path(
     nxt = [_GI_ORDER]
     pfx = [*defs, *_dir_ignores(root, root, "", options, nxt)]
     trace: list[str] = []
-    p_ign: IgnoreRule | None = None
+    parent_ignored: IgnoreRule | None = None
     parts = rel.split("/")
 
     for i in range(len(parts) - 1):
         anc = "/".join(parts[: i + 1])
         active = [*pfx, *cfgs] if cfgs else pfx
-        ign, win, at = evaluate_rules(active, anc, is_dir=True, inherited=p_ign, record_trace=True)
+        ign, win, at = evaluate_rules(
+            active, anc, is_dir=True, inherited=parent_ignored, record_trace=True
+        )
         trace.extend(f"[{anc}/] {t}" for t in at)
         if ign and win:
             if not has_possible_reinclusion(active, anc, win):
                 trace.append(f"[{anc}/] pruned (no later negated rule can re-include)")
                 msg = f"pruned ancestor directory by {win.raw!r} ({win.source})"
                 return ScanDecision(rel, exists, False, msg, win.raw, win.source, tuple(trace))
-            p_ign = win
+            parent_ignored = win
         else:
-            p_ign = None
+            parent_ignored = None
         if (anc_abs := root / anc).is_dir():
             pfx.extend(_dir_ignores(root, anc_abs, anc, options, nxt))
 
     active = [*pfx, *cfgs] if cfgs else pfx
     is_dir = abs_t.is_dir() if exists else False
-    ign, win, lt = evaluate_rules(active, rel, is_dir=is_dir, inherited=p_ign, record_trace=True)
+    ign, win, lt = evaluate_rules(
+        active, rel, is_dir=is_dir, inherited=parent_ignored, record_trace=True
+    )
     trace.extend(lt)
     if ign and win:
         reason = f"excluded by {win.raw!r} ({win.source})"

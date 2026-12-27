@@ -10,18 +10,20 @@ import re
 from typing import Any
 
 from plumb.core.glob import PlumbConfigError, compile_posix_glob, normalize_rel_path
-from plumb.core.model import Diagnostic, FactReader, FileScope, Rule
-from plumb.facts.python import PYTHON_AST
-from plumb.facts.structured import JSON_DOC, TOML_DOC, YAML_DOC
-from plumb.rules._common import (
+from plumb.core.model import Diagnostic, FactReader, FileEntry, FileScope, Rule
+from plumb.core.validate import (
     compile_regex,
-    make_rule,
     require_bool,
+    require_choice,
     require_int,
+    require_mapping,
+    require_str,
     require_str_list,
 )
+from plumb.facts.python import PYTHON_AST
+from plumb.facts.structured import JSON_DOC, STRUCTURED_BY_FORMAT, lookup_dotted
+from plumb.rules._common import make_rule
 
-_STRUCT = {"toml": TOML_DOC, "json": JSON_DOC, "yaml": YAML_DOC}
 _SRC_KEYS = frozenset({"path", "format", "key", "name", "pattern", "capture_group", "optional"})
 _FMTS = frozenset({"toml", "json", "yaml", "python_assign", "regex"})
 
@@ -36,13 +38,11 @@ def make_manifest_sha256_rule(
     **kw: Any,
 ) -> Rule:
     """Verify vendored SHA-256 manifests via JSON_DOC with path-traversal protection."""
-    if not isinstance(manifest_glob, str) or not manifest_glob.strip():
-        raise PlumbConfigError("Parameter 'manifest_glob' must be a non-empty string")
-    compile_posix_glob(manifest_glob.strip("/"))
-    if not isinstance(sha256_key, str) or not sha256_key:
-        raise PlumbConfigError("Parameter 'sha256_key' must be a non-empty string")
+    mglob = require_str(manifest_glob, "manifest_glob")
+    compile_posix_glob(mglob.strip("/"))
+    skey = require_str(sha256_key, "sha256_key")
     ign_sfxs = tuple(s.lower() for s in require_str_list(ignore_suffixes, "ignore_suffixes"))
-    scope = FileScope(include_globs=(manifest_glob,))
+    scope = FileScope(include_globs=(mglob,))
 
     def check(store: FactReader) -> list[Diagnostic]:
         inv, diags = store.inventory, []
@@ -55,18 +55,14 @@ def make_manifest_sha256_rule(
             if doc.error is not None:
                 err(mp, f"failed to parse manifest JSON: {doc.error}", f"manifest:schema:{mp}")
                 continue
-            if not isinstance(doc.data, Mapping) or not isinstance(
-                doc.data.get(sha256_key), Mapping
-            ):
-                err(mp, f"manifest missing mapping at key {sha256_key!r}", f"manifest:schema:{mp}")
+            if not isinstance(doc.data, Mapping) or not isinstance(doc.data.get(skey), Mapping):
+                err(mp, f"manifest missing mapping at key {skey!r}", f"manifest:schema:{mp}")
                 continue
             mdir = mp.rsplit("/", 1)[0] if "/" in mp else ""
             declared: set[str] = set()
-            for rk, exp in sorted(doc.data[sha256_key].items()):
+            for rk, exp in sorted(doc.data[skey].items()):
                 if not isinstance(rk, str) or not isinstance(exp, str):
-                    err(
-                        mp, f"invalid {sha256_key!r} entry for {rk!r}", f"manifest:schema:{mp}:{rk}"
-                    )
+                    err(mp, f"invalid {skey!r} entry for {rk!r}", f"manifest:schema:{mp}:{rk}")
                     continue
                 cleaned = rk.replace("\\", "/")
                 nk = posixpath.normpath(cleaned)
@@ -107,7 +103,7 @@ def make_manifest_sha256_rule(
                     )
         return diags
 
-    desc = f"Verify SHA-256 manifests matching {manifest_glob!r}."
+    desc = f"Verify SHA-256 manifests matching {mglob!r}."
     return make_rule(
         id, code, desc, ("structured.json",), check, kw, scope="repo", file_scope=scope
     )
@@ -124,110 +120,105 @@ class _ParitySrc:
     optional: bool
 
 
-def _walk_key(data: Any, dotted: str) -> tuple[bool, Any]:
-    cur = data
-    for p in dotted.split("."):
-        if isinstance(cur, Mapping) and p in cur:
-            cur = cur[p]
-        else:
-            return False, None
-    return True, cur
-
-
 def _py_assign(tree: ast.Module, name: str) -> tuple[bool, Any]:
-    for s in tree.body:
-        if isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant):
-            if any(isinstance(t, ast.Name) and t.id == name for t in s.targets):
-                return True, s.value.value
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
+            if any(isinstance(t, ast.Name) and t.id == name for t in stmt.targets):
+                return True, stmt.value.value
         elif (
-            isinstance(s, ast.AnnAssign)
-            and isinstance(s.target, ast.Name)
-            and s.target.id == name
-            and isinstance(s.value, ast.Constant)
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == name
+            and isinstance(stmt.value, ast.Constant)
         ):
-            return True, s.value.value
+            return True, stmt.value.value
     return False, None
+
+
+def _extract_parity_value(
+    store: FactReader, src: _ParitySrc, entry: FileEntry, label: str
+) -> tuple[str | None, str | None]:
+    """Return ``(value, error_message)`` for one parity source."""
+    if src.fmt in STRUCTURED_BY_FORMAT:
+        doc = store.fact(STRUCTURED_BY_FORMAT[src.fmt], src.path)
+        if doc.error is not None:
+            return None, f"failed to parse {src.path} for parity {label!r}: {doc.error}"
+        found, val = lookup_dotted(doc.data, src.key or "")
+        if not found:
+            return None, f"key {src.key!r} missing in {src.path} for parity {label!r}"
+        return str(val), None
+    if src.fmt == "python_assign":
+        af = store.fact(PYTHON_AST, src.path)
+        if af.tree is None:
+            return None, f"syntax error in {src.path}: {af.syntax_error}"
+        found, val = _py_assign(af.tree, src.name or "")
+        if not found:
+            return None, f"literal assignment {src.name!r} not found in {src.path}"
+        return str(val), None
+    store.record_inspected(src.path)
+    assert src.regex is not None
+    if (m := src.regex.search(entry.read_text(encoding="utf-8", errors="replace"))) is None:
+        return None, f"pattern did not match in {src.path} for parity {label!r}"
+    return str(m.group(src.cg)), None
 
 
 def make_value_parity_rule(
     id: str, code: str, *, label: str, sources: Sequence[Mapping[str, Any]], **kw: Any
 ) -> Rule:
     """Enforce exact stringified value parity across heterogeneous config and source files."""
-    if not isinstance(label, str) or not label.strip():
-        raise PlumbConfigError("integrity.value_parity requires a non-empty 'label'")
+    valid_label = require_str(label, "label")
     if not isinstance(sources, Sequence) or isinstance(sources, (str, bytes)) or len(sources) < 2:
         raise PlumbConfigError("integrity.value_parity requires at least 2 entries in 'sources'")
     parsed, reqs = [], set()
     for i, item in enumerate(sources):
         ctx = f"sources[{i}]"
-        if not isinstance(item, Mapping) or (set(item) - _SRC_KEYS):
-            raise PlumbConfigError(f"{ctx} must be a valid parity source table")
-        p, fmt = item.get("path"), item.get("format")
-        if not isinstance(p, str) or not p.strip() or not isinstance(fmt, str) or fmt not in _FMTS:
-            raise PlumbConfigError(f"{ctx} requires valid 'path' and 'format' in {sorted(_FMTS)}")
-        opt = require_bool(item.get("optional", False), f"{ctx}.optional")
-        cg = require_int(item.get("capture_group", 1), f"{ctx}.capture_group", minimum=0)
-        key, name, pat, comp = item.get("key"), item.get("name"), item.get("pattern"), None
-        if fmt in _STRUCT:
-            if not isinstance(key, str) or not key.strip():
-                raise PlumbConfigError(f"{ctx}.key is required for format {fmt!r}")
-            reqs.add(_STRUCT[fmt].id)
+        tbl = require_mapping(item, ctx, allowed_keys=_SRC_KEYS)
+        path = require_str(tbl.get("path"), f"{ctx}.path")
+        fmt = require_choice(tbl.get("format"), f"{ctx}.format", _FMTS)
+        opt = require_bool(tbl.get("optional", False), f"{ctx}.optional")
+        cg = require_int(tbl.get("capture_group", 1), f"{ctx}.capture_group", minimum=0)
+        key, name, comp = None, None, None
+        if fmt in STRUCTURED_BY_FORMAT:
+            key = require_str(tbl.get("key"), f"{ctx}.key")
+            reqs.add(STRUCTURED_BY_FORMAT[fmt].id)
         elif fmt == "python_assign":
-            if not isinstance(name, str) or not name.strip():
-                raise PlumbConfigError(f"{ctx}.name is required for format 'python_assign'")
+            name = require_str(tbl.get("name"), f"{ctx}.name")
             reqs.add("python.ast")
         else:
-            comp = compile_regex(pat if isinstance(pat, str) else "", param_name=f"{ctx}.pattern")
+            comp = compile_regex(tbl.get("pattern"), param_name=f"{ctx}.pattern")
             if cg > comp.groups:
                 raise PlumbConfigError(f"{ctx}.capture_group={cg} exceeds groups in pattern")
-        parsed.append(_ParitySrc(normalize_rel_path(p), fmt, key, name, comp, cg, opt))
+        parsed.append(_ParitySrc(normalize_rel_path(path), fmt, key, name, comp, cg, opt))
 
     def check(store: FactReader) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         vals: list[tuple[str, str]] = []
 
         def err(path: str, msg: str) -> None:
-            diags.append(Diagnostic(code, path, msg, subject=f"parity:{label}:{path}"))
+            diags.append(Diagnostic(code, path, msg, subject=f"parity:{valid_label}:{path}"))
 
-        for s in parsed:
-            if (e := store.inventory.get(s.path)) is None:
-                if not s.optional:
-                    err(s.path, f"parity source missing for {label!r}: {s.path}")
+        for src in parsed:
+            if (entry := store.inventory.get(src.path)) is None:
+                if not src.optional:
+                    err(src.path, f"parity source missing for {valid_label!r}: {src.path}")
                 continue
-            if s.fmt in _STRUCT:
-                doc = store.fact(_STRUCT[s.fmt], s.path)
-                if doc.error is not None:
-                    err(s.path, f"failed to parse {s.path} for parity {label!r}: {doc.error}")
-                elif not (res := _walk_key(doc.data, s.key or ""))[0]:
-                    err(s.path, f"key {s.key!r} missing in {s.path} for parity {label!r}")
-                else:
-                    vals.append((s.path, str(res[1])))
-            elif s.fmt == "python_assign":
-                af = store.fact(PYTHON_AST, s.path)
-                if af.tree is None:
-                    err(s.path, f"syntax error in {s.path}: {af.syntax_error}")
-                elif not (res := _py_assign(af.tree, s.name or ""))[0]:
-                    err(s.path, f"literal assignment {s.name!r} not found in {s.path}")
-                else:
-                    vals.append((s.path, str(res[1])))
-            else:
-                store.record_inspected(s.path)
-                assert s.regex is not None
-                if (m := s.regex.search(e.read_text(encoding="utf-8", errors="replace"))) is None:
-                    err(s.path, f"pattern did not match in {s.path} for parity {label!r}")
-                else:
-                    vals.append((s.path, str(m.group(s.cg))))
+            val, err_msg = _extract_parity_value(store, src, entry, valid_label)
+            if err_msg is not None:
+                err(src.path, err_msg)
+            elif val is not None:
+                vals.append((src.path, val))
         if len(vals) >= 2:
-            ref_p, ref_v = vals[0]
-            for sp, v in vals[1:]:
-                if v != ref_v:
+            ref_path, ref_val = vals[0]
+            for src_path, val in vals[1:]:
+                if val != ref_val:
                     err(
-                        sp,
-                        f"parity mismatch for {label!r}: {sp} has {v!r}, expected {ref_v!r} (from {ref_p})",
+                        src_path,
+                        f"parity mismatch for {valid_label!r}: {src_path} has {val!r}, "
+                        f"expected {ref_val!r} (from {ref_path})",
                     )
         return diags
 
-    desc = f"Enforce value parity for {label!r} across configured files."
+    desc = f"Enforce value parity for {valid_label!r} across configured files."
     return make_rule(id, code, desc, tuple(sorted(reqs)), check, kw, scope="repo")
 
 

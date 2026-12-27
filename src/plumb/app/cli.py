@@ -9,14 +9,22 @@ import sys
 
 from plumb._version import __version__
 from plumb.app.builtin import BUILTIN_GRAPH_SOURCES, build_default_engine
-from plumb.app.config import load_config_into_engine, load_plugin_specs, load_scan_config
-from plumb.app.plugins import load_plugin
+from plumb.app.config import (
+    load_config_into_engine,
+    load_plugins_from_config,
+    load_scan_config,
+    resolve_input_file,
+)
 from plumb.app.reporters import format_dot, format_json, format_mermaid, format_sarif, format_text
-from plumb.core.baseline import baseline_from_diagnostics, load_baseline, save_baseline
-from plumb.core.engine import FactStore, RunOptions
+from plumb.core.baseline import (
+    baseline_from_diagnostics,
+    load_baseline,
+    save_baseline,
+    shrink_baseline,
+)
 from plumb.core.glob import PlumbConfigError
-from plumb.core.model import ViolationBaseline
 from plumb.core.scanner import explain_path, scan_repo
+from plumb.core.store import FactStore
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,13 +75,6 @@ def _require_dir(repo_root: Path) -> Path:
     return repo_root.resolve()
 
 
-def _resolve_baseline(root: Path, raw: Path) -> Path:
-    for cand in [raw] if raw.is_absolute() else [raw, root / raw]:
-        if cand.is_file():
-            return cand.resolve()
-    raise PlumbConfigError(f"Baseline file not found: {raw}")
-
-
 def _cmd_check(args: argparse.Namespace) -> int:
     root = _require_dir(args.repo_root)
     if (args.update_baseline or args.strict_baseline) and args.baseline is None:
@@ -81,7 +82,11 @@ def _cmd_check(args: argparse.Namespace) -> int:
     if args.update_baseline and args.files is not None:
         raise PlumbConfigError("--update-baseline cannot be used with --files (partial scan)")
 
-    b_path = _resolve_baseline(root, args.baseline) if args.baseline is not None else None
+    b_path = (
+        resolve_input_file(root, args.baseline, label="Baseline file")
+        if args.baseline is not None
+        else None
+    )
     b_obj = load_baseline(b_path) if b_path is not None else None
     engine = build_default_engine()
     ld = load_config_into_engine(engine, root, config_path=args.config)
@@ -92,31 +97,23 @@ def _cmd_check(args: argparse.Namespace) -> int:
             p if p.is_absolute() else (p.resolve() if not (root / p).exists() and p.exists() else p)
             for p in args.files
         )
-    ss = ld.strict_suppressions if args.strict_suppressions is None else args.strict_suppressions
-    eb = ld.empty_rule_behavior if args.empty_rule_behavior is None else args.empty_rule_behavior
-    opts = RunOptions(
-        only_codes=tuple(args.rules) if args.rules is not None else None,
-        suppressions=ld.suppressions,
-        strict_suppressions=ss,
+    opts = ld.to_run_options(
+        only_codes=args.rules,
+        strict_suppressions=args.strict_suppressions,
         baseline=b_obj,
         strict_baseline=args.strict_baseline,
-        empty_rule_behavior=eb,
-        scan=ld.scan,
+        empty_rule_behavior=args.empty_rule_behavior,
         files=cfiles,
         no_exclude=args.no_exclude,
     )
     res = engine.run(root, opts)
 
     if args.update_baseline and b_path and b_obj and res.resolved_baseline:
-        shrunk = baseline_from_diagnostics(res.frozen)
-        if args.rules:
-            sel = set(args.rules)
-            if kept := tuple(e for e in b_obj.entries if e.code not in sel):
-                merged = sorted(
-                    (*shrunk.entries, *kept),
-                    key=lambda e: (e.code, e.path, e.fingerprint, e.subject, e.message),
-                )
-                shrunk = ViolationBaseline(b_obj.schema_version, tuple(merged))
+        shrunk = shrink_baseline(
+            b_obj,
+            res.frozen,
+            active_codes=args.rules,
+        )
         save_baseline(shrunk, b_path)
 
     if args.fmt == "json":
@@ -132,12 +129,10 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     root = _require_dir(args.repo_root)
     engine = build_default_engine()
     ld = load_config_into_engine(engine, root, config_path=args.config)
-    opts = RunOptions(
-        only_codes=tuple(args.rules) if args.rules is not None else None,
-        suppressions=ld.suppressions,
+    opts = ld.to_run_options(
+        only_codes=args.rules,
         strict_suppressions=False,
         empty_rule_behavior="allow",
-        scan=ld.scan,
     )
     res = engine.run(root, opts)
     out = args.output if args.output.is_absolute() else (root / args.output)
@@ -152,9 +147,7 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     scan_opts = load_scan_config(root, config_path=args.config)
     engine = build_default_engine()
     if args.source not in {s.name for s in BUILTIN_GRAPH_SOURCES}:
-        cfg_p, specs = load_plugin_specs(root, config_path=args.config)
-        for spec in specs:
-            load_plugin(engine, spec, root, config_dir=cfg_p.parent if cfg_p else None)
+        load_plugins_from_config(engine, root, config_path=args.config)
     if (gs := engine.graph_sources.get(args.source)) is None:
         avail = ", ".join(sorted(engine.graph_sources))
         raise PlumbConfigError(f"Unknown graph source {args.source!r}; available: {avail}")

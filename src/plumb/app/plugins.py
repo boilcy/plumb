@@ -9,11 +9,19 @@ import importlib.util
 from pathlib import Path
 import sys
 from types import ModuleType
+from typing import Any
 
 from plumb.core.engine import PlumbEngine
 from plumb.core.glob import PlumbConfigError
 from plumb.core.graph import GraphSource
 from plumb.core.model import Extractor, Query, Rule
+
+_DECLARATIVE_REGISTRARS: tuple[tuple[str, type[Any], str], ...] = (
+    ("EXTRACTORS", Extractor, "register_extractor"),
+    ("QUERIES", Query, "register_query"),
+    ("GRAPH_SOURCES", GraphSource, "register_graph_source"),
+    ("RULES", Rule, "register_rule"),
+)
 
 
 def _load_plugin_module(
@@ -86,28 +94,19 @@ def load_plugin(
         except Exception as exc:
             raise PlumbConfigError(f"Plugin {spec_str!r} register(engine) failed: {exc}") from exc
 
-    if (extractors := getattr(module, "EXTRACTORS", None)) is not None:
+    for attr, expected_type, method_name in _DECLARATIVE_REGISTRARS:
+        if (items := getattr(module, attr, None)) is None:
+            continue
         found = True
-        for ext in extractors:
-            if not isinstance(ext, Extractor):
-                raise PlumbConfigError(f"Plugin {spec_str!r}: EXTRACTORS must contain Extractor")
-            engine.register_extractor(ext)
-
-    if (queries := getattr(module, "QUERIES", None)) is not None:
-        found = True
-        for q in queries:
-            if not isinstance(q, Query):
-                raise PlumbConfigError(f"Plugin {spec_str!r}: QUERIES must contain Query")
-            engine.register_query(q)
-
-    if (sources := getattr(module, "GRAPH_SOURCES", None)) is not None:
-        found = True
-        for src in sources:
-            if not isinstance(src, GraphSource):
+        if not isinstance(items, (list, tuple, set, frozenset)):
+            raise PlumbConfigError(f"Plugin {spec_str!r}: {attr} must be a list, tuple, or set")
+        register = getattr(engine, method_name)
+        for item in items:
+            if not isinstance(item, expected_type):
                 raise PlumbConfigError(
-                    f"Plugin {spec_str!r}: GRAPH_SOURCES must contain GraphSource"
+                    f"Plugin {spec_str!r}: {attr} must contain {expected_type.__name__}"
                 )
-            engine.register_graph_source(src)
+            register(item)
 
     if (factories := getattr(module, "RULE_FACTORIES", None)) is not None:
         found = True
@@ -119,13 +118,6 @@ def load_plugin(
                     f"Plugin {spec_str!r}: RULE_FACTORIES must map str -> callable"
                 )
             engine.register_rule_factory(name, fn)
-
-    if (rules := getattr(module, "RULES", None)) is not None:
-        found = True
-        for rule in rules:
-            if not isinstance(rule, Rule):
-                raise PlumbConfigError(f"Plugin {spec_str!r}: RULES must contain Rule")
-            engine.register_rule(rule)
 
     if not found:
         raise PlumbConfigError(

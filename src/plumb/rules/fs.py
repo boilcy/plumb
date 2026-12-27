@@ -9,11 +9,13 @@ from typing import Any
 from plumb.core.glob import (
     PlumbConfigError,
     compile_posix_glob,
+    is_under_path,
     match_posix_glob,
     normalize_rel_path,
 )
 from plumb.core.model import Diagnostic, FactReader, FileScope, Rule
-from plumb.rules._common import make_rule, pop_scope, require_str_list
+from plumb.core.validate import require_str, require_str_list
+from plumb.rules._common import make_rule, pop_scope
 
 
 def make_forbid_paths_rule(
@@ -39,14 +41,13 @@ def make_forbid_paths_rule(
             "fs.forbid_paths requires forbidden_globs, forbidden_suffixes, or forbidden_names"
         )
     allow_pfx = tuple(normalize_rel_path(p) for p in require_str_list(allow_under, "allow_under"))
-    if not isinstance(message, str):
-        raise PlumbConfigError("Parameter 'message' must be a string")
+    msg_text = require_str(message, "message", non_empty=False)
 
     def check(store: FactReader) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         for entry in store.iter_files(scope):
             rp = entry.rel_path
-            if allow_pfx and any(not p or rp == p or rp.startswith(f"{p}/") for p in allow_pfx):
+            if allow_pfx and any(is_under_path(rp, p) for p in allow_pfx):
                 continue
             reason: str | None = None
             if hit := next((p for p in globs if match_posix_glob(rp, p)), None):
@@ -58,7 +59,7 @@ def make_forbid_paths_rule(
             if reason is not None:
                 diags.append(
                     Diagnostic(
-                        code, rp, message or f"forbidden path ({reason})", subject=f"path:{rp}"
+                        code, rp, msg_text or f"forbidden path ({reason})", subject=f"path:{rp}"
                     )
                 )
         return diags
@@ -75,6 +76,12 @@ def make_forbid_paths_rule(
         file_scope=scope,
         negative_existence=neg,
     )
+
+
+def _is_ignored_dir(
+    name: str, ignore_names: frozenset[str], ignore_prefixes: tuple[str, ...]
+) -> bool:
+    return name in ignore_names or any(name.startswith(p) for p in ignore_prefixes)
 
 
 def make_require_files_rule(
@@ -100,51 +107,44 @@ def make_require_files_rule(
     ign_pfx = tuple(p for p in require_str_list(ignore_prefixes, "ignore_prefixes") if p)
     ign_names = frozenset(require_str_list(ignore_dirs, "ignore_dirs"))
     if parent_glob is not None:
-        if not isinstance(parent_glob, str) or not parent_glob.strip():
-            raise PlumbConfigError("Parameter 'parent_glob' must be a non-empty string")
-        compile_posix_glob(parent_glob.strip("/"))
-        fscope, norm_p = FileScope(include_globs=(parent_glob,)), None
+        valid_glob = require_str(parent_glob, "parent_glob")
+        compile_posix_glob(valid_glob.strip("/"))
+        fscope, norm_p = FileScope(include_globs=(valid_glob,)), None
     else:
-        assert isinstance(parent_dir, str)
-        norm_p = normalize_rel_path(parent_dir)
+        valid_dir = require_str(parent_dir, "parent_dir", non_empty=False)
+        norm_p = normalize_rel_path(valid_dir)
         fscope = FileScope(under=norm_p) if norm_p else None
 
     def check(store: FactReader) -> list[Diagnostic]:
         inv, targets = store.inventory, []
-        for d in sorted(inv.dirs):
-            if not inv.is_checked_out(d):
+        for rel_dir in sorted(inv.dirs):
+            if not inv.is_checked_out(rel_dir):
                 continue
             if parent_glob is not None:
-                name = PurePosixPath(d).name
-                if (
-                    name not in ign_names
-                    and not any(name.startswith(p) for p in ign_pfx)
-                    and match_posix_glob(d, parent_glob)
+                name = PurePosixPath(rel_dir).name
+                if not _is_ignored_dir(name, ign_names, ign_pfx) and match_posix_glob(
+                    rel_dir, parent_glob
                 ):
-                    targets.append(d)
+                    targets.append(rel_dir)
             else:
                 pfx = f"{norm_p}/" if norm_p else ""
-                if pfx and not d.startswith(pfx):
+                if pfx and not rel_dir.startswith(pfx):
                     continue
-                child = d[len(pfx) :]
-                if (
-                    "/" not in child
-                    and child not in ign_names
-                    and not any(child.startswith(p) for p in ign_pfx)
-                ):
-                    targets.append(d)
+                child = rel_dir[len(pfx) :]
+                if "/" not in child and not _is_ignored_dir(child, ign_names, ign_pfx):
+                    targets.append(rel_dir)
         diags: list[Diagnostic] = []
         for cdir in targets:
             for req in req_files:
-                t = f"{cdir}/{req}"
-                store.record_inspected(t)
-                if inv.get(t) is None:
+                target = f"{cdir}/{req}"
+                store.record_inspected(target)
+                if inv.get(target) is None:
                     diags.append(
                         Diagnostic(
                             code,
-                            t,
+                            target,
                             f"missing required file {req!r} in {cdir!r}",
-                            subject=f"missing:{t}",
+                            subject=f"missing:{target}",
                         )
                     )
         return diags

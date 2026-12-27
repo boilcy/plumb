@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Sequence
+from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
 
-from plumb.core.model import BaselineEntry, Diagnostic, PlumbConfigError, ViolationBaseline
+from plumb.core.glob import PlumbConfigError
+from plumb.core.model import BaselineEntry, Diagnostic, ViolationBaseline
 
 BASELINE_SCHEMA_VERSION = 2
 
@@ -77,16 +79,7 @@ def save_baseline(baseline: ViolationBaseline, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": baseline.schema_version,
-        "entries": [
-            {
-                "code": e.code,
-                "path": e.path,
-                "subject": e.subject,
-                "fingerprint": e.fingerprint,
-                "message": e.message,
-            }
-            for e in sorted(baseline.entries, key=_sort_key)
-        ],
+        "entries": [asdict(e) for e in sorted(baseline.entries, key=_sort_key)],
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -117,3 +110,21 @@ def apply_baseline(
         if i not in matched and (active_set is None or e.code in active_set)
     )
     return tuple(new_d), tuple(frozen_d), resolved
+
+
+def shrink_baseline(
+    baseline: ViolationBaseline,
+    frozen: Sequence[Diagnostic],
+    *,
+    active_codes: Iterable[str] | None = None,
+) -> ViolationBaseline:
+    """Return a shrunk baseline retaining still-frozen diagnostics and unselected rule codes."""
+    shrunk = baseline_from_diagnostics(frozen)
+    if active_codes is None:
+        return shrunk
+    selected = frozenset(active_codes)
+    kept = tuple(e for e in baseline.entries if e.code not in selected)
+    if not kept:
+        return shrunk
+    merged = sorted((*shrunk.entries, *kept), key=_sort_key)
+    return ViolationBaseline(baseline.schema_version, tuple(merged))

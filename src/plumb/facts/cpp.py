@@ -124,8 +124,8 @@ def _splice(clean: str) -> tuple[str, list[int]]:
     return "".join((*out, clean[last:])), breaks
 
 
-def _parse_base_clause(clause: str) -> tuple[str, ...]:
-    sp, _ = _splice(sanitize_cpp(clause))
+def _parse_base_clause(clause: str, *, already_sanitized: bool = False) -> tuple[str, ...]:
+    sp = clause if already_sanitized else _splice(sanitize_cpp(clause))[0]
     seps = [i for i, ch in _iter_top_level(sp) if ch == ","]
     bases: list[str] = []
     for a, b in zip([0, *(i + 1 for i in seps)], [*seps, len(sp)]):
@@ -200,7 +200,13 @@ def extract_cpp_lexical(
             for idx, ch in _iter_top_level(sp, pos + 1):
                 if ch in "{;}":
                     if ch == "{":
-                        classes.append(CppClass(ln, name, _parse_base_clause(sp[pos + 1 : idx])))
+                        classes.append(
+                            CppClass(
+                                ln,
+                                name,
+                                _parse_base_clause(sp[pos + 1 : idx], already_sanitized=True),
+                            )
+                        )
                     break
     return tuple(includes), tuple(sorted(classes, key=lambda c: (c.line, c.name)))
 

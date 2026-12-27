@@ -7,11 +7,12 @@ from pathlib import Path
 import re
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError, normalize_rel_path
+from plumb.core.glob import is_under_path, normalize_rel_path
 from plumb.core.model import Diagnostic, FactReader, Rule
+from plumb.core.validate import require_bool, require_str, require_str_list
 from plumb.facts.justfile import JUSTFILE
-from plumb.facts.markdown import MARKDOWN
-from plumb.rules._common import make_rule, pop_scope, require_bool, require_str_list
+from plumb.facts.markdown import MARKDOWN, MarkdownFence
+from plumb.rules._common import make_rule, pop_scope
 
 _SKIP_PFX = ("#", "http://", "https://", "mailto:", "file://", "data:")
 _LINE_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
@@ -117,7 +118,7 @@ def make_docs_broken_links_rule(
                         continue
                     cand = txt.split("#", 1)[0].split(":", 1)[0].strip()
                     if pfxs:
-                        if not any(cand == p or cand.startswith(f"{p}/") for p in pfxs):
+                        if not any(is_under_path(cand, p) for p in pfxs):
                             continue
                     elif "/" not in cand:
                         continue
@@ -147,14 +148,13 @@ def make_docs_unknown_just_recipes_rule(
 ) -> Rule:
     """Verify `just <recipe>` commands in Markdown (and optional justfile bodies) exist."""
     scope = pop_scope(kw)
-    if not isinstance(justfile_path, str) or not justfile_path.strip():
-        raise PlumbConfigError("Parameter 'justfile_path' must be a non-empty string")
+    jf_path = require_str(justfile_path, "justfile_path")
     chk_bodies = require_bool(check_recipe_bodies, "check_recipe_bodies")
 
     def check(store: FactReader) -> list[Diagnostic]:
-        if store.inventory.get(justfile_path) is None:
+        if store.inventory.get(jf_path) is None:
             return []
-        jf = store.fact(JUSTFILE, justfile_path)
+        jf = store.fact(JUSTFILE, jf_path)
         valid, diags = jf.all_names, []
 
         def scan(path: str, ln_no: int, text: str, note: str) -> None:
@@ -166,16 +166,16 @@ def make_docs_unknown_just_recipes_rule(
         for entry, fact in store.facts(MARKDOWN, scope):
             for fence in fact.fences:
                 for off, ln in enumerate(fence.lines, 1):
-                    scan(entry.rel_path, fence.start_line + off, ln, f"not in {justfile_path}")
+                    scan(entry.rel_path, fence.start_line + off, ln, f"not in {jf_path}")
             for sp in fact.code_spans:
-                scan(entry.rel_path, sp.line, sp.text, f"not in {justfile_path}")
+                scan(entry.rel_path, sp.line, sp.text, f"not in {jf_path}")
         if chk_bodies:
             for r in jf.recipes:
                 for off, ln in enumerate(r.body_lines, 1):
-                    scan(justfile_path, r.line + off, ln, f"in recipe {r.name!r}")
+                    scan(jf_path, r.line + off, ln, f"in recipe {r.name!r}")
         return diags
 
-    desc = f"Verify referenced 'just <recipe>' commands exist in {justfile_path}."
+    desc = f"Verify referenced 'just <recipe>' commands exist in {jf_path}."
     reqs = ("markdown.doc", "justfile.doc")
     return make_rule(id, code, desc, reqs, check, kw, scope="repo", file_scope=scope)
 
@@ -200,6 +200,65 @@ def _check_balanced(line: str) -> str | None:
     return "unclosed double quote" if in_q else (f"unclosed '{stack[-1]}'" if stack else None)
 
 
+def _check_mermaid_fence(
+    rel_path: str,
+    fence: MarkdownFence,
+    *,
+    code: str,
+    valid_hdrs: frozenset[str],
+    forbid_html: bool,
+    out: list[Diagnostic],
+) -> None:
+    def err(ln: int, msg: str, sub: str) -> None:
+        out.append(Diagnostic(code, rel_path, msg, ln, subject=sub))
+
+    idx, lines = 0, fence.lines
+    if idx < len(lines) and lines[idx].strip() == "---":
+        idx += 1
+        while idx < len(lines) and lines[idx].strip() != "---":
+            idx += 1
+        idx = min(idx + 1, len(lines))
+    hdr, h_off = "", 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        idx += 1
+        if stripped and not stripped.startswith("%%"):
+            hdr, h_off = stripped.split()[0], idx
+            break
+    if not hdr or hdr not in valid_hdrs:
+        err(
+            fence.start_line + (h_off or 1),
+            f"invalid or unsupported Mermaid diagram header {hdr!r}",
+            f"mermaid:header:{fence.start_line}",
+        )
+        return
+    depth, is_seq = 0, (hdr == "sequenceDiagram")
+    for off in range(h_off, len(lines)):
+        stripped = lines[off].strip()
+        if not stripped or stripped.startswith("%%"):
+            continue
+        ln_no, tok = fence.start_line + off + 1, stripped.split()[0]
+        if tok in _BLOCK_OPENS:
+            depth += 1
+        elif tok == "end":
+            if depth == 0:
+                err(ln_no, "Mermaid unmatched 'end' without open block", f"mermaid:block:{ln_no}")
+            else:
+                depth -= 1
+        if forbid_html and _HTML_RE.search(stripped):
+            err(ln_no, "HTML tags are forbidden in Mermaid diagram", f"mermaid:html:{ln_no}")
+        target = stripped.split(":", 1)[0] if is_seq and ":" in stripped else stripped
+        if berr := _check_balanced(target):
+            kind = "quote" if "quote" in berr else "bracket"
+            err(ln_no, f"Mermaid syntax error: {berr}", f"mermaid:{kind}:{ln_no}")
+    if depth > 0:
+        err(
+            fence.end_line,
+            f"Mermaid diagram has {depth} unclosed block(s)",
+            f"mermaid:block:{fence.end_line}",
+        )
+
+
 def make_docs_mermaid_syntax_rule(
     id: str,
     code: str = "DOC003",
@@ -215,71 +274,16 @@ def make_docs_mermaid_syntax_rule(
 
     def check(store: FactReader) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
-
-        def err(path: str, ln: int, msg: str, sub: str) -> None:
-            diags.append(Diagnostic(code, path, msg, ln, subject=sub))
-
         for entry, fact in store.facts(MARKDOWN, scope):
-            rp = entry.rel_path
             for fence in fact.fences:
-                if fence.language.lower() != "mermaid":
-                    continue
-                idx, lines = 0, fence.lines
-                if idx < len(lines) and lines[idx].strip() == "---":
-                    idx += 1
-                    while idx < len(lines) and lines[idx].strip() != "---":
-                        idx += 1
-                    idx = min(idx + 1, len(lines))
-                hdr, h_off = "", 0
-                while idx < len(lines):
-                    s = lines[idx].strip()
-                    idx += 1
-                    if s and not s.startswith("%%"):
-                        hdr, h_off = s.split()[0], idx
-                        break
-                if not hdr or hdr not in valid_hdrs:
-                    msg = f"invalid or unsupported Mermaid diagram header {hdr!r}"
-                    err(
-                        rp,
-                        fence.start_line + (h_off or 1),
-                        msg,
-                        f"mermaid:header:{fence.start_line}",
-                    )
-                    continue
-                depth, is_seq = 0, (hdr == "sequenceDiagram")
-                for off in range(h_off, len(lines)):
-                    s = lines[off].strip()
-                    if not s or s.startswith("%%"):
-                        continue
-                    ln_no, tok = fence.start_line + off + 1, s.split()[0]
-                    if tok in _BLOCK_OPENS:
-                        depth += 1
-                    elif tok == "end":
-                        if depth == 0:
-                            err(
-                                rp,
-                                ln_no,
-                                "Mermaid unmatched 'end' without open block",
-                                f"mermaid:block:{ln_no}",
-                            )
-                        else:
-                            depth -= 1
-                    if no_html and _HTML_RE.search(s):
-                        err(
-                            rp,
-                            ln_no,
-                            "HTML tags are forbidden in Mermaid diagram",
-                            f"mermaid:html:{ln_no}",
-                        )
-                    if berr := _check_balanced(s.split(":", 1)[0] if is_seq and ":" in s else s):
-                        kind = "quote" if "quote" in berr else "bracket"
-                        err(rp, ln_no, f"Mermaid syntax error: {berr}", f"mermaid:{kind}:{ln_no}")
-                if depth > 0:
-                    err(
-                        rp,
-                        fence.end_line,
-                        f"Mermaid diagram has {depth} unclosed block(s)",
-                        f"mermaid:block:{fence.end_line}",
+                if fence.language.lower() == "mermaid":
+                    _check_mermaid_fence(
+                        entry.rel_path,
+                        fence,
+                        code=code,
+                        valid_hdrs=valid_hdrs,
+                        forbid_html=no_html,
+                        out=diags,
                     )
         return diags
 

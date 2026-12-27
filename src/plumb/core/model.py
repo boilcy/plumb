@@ -1,4 +1,4 @@
-"""Immutable L1 domain types, descriptors, and FactReader protocol."""
+"""Immutable L1 domain types, governance codes, descriptors, and FactReader protocol."""
 
 from __future__ import annotations
 
@@ -10,13 +10,25 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload
 
-from plumb.core.glob import PlumbConfigError as PlumbConfigError
-from plumb.core.glob import match_posix_glob, normalize_rel_path
+from plumb.core.glob import (
+    PlumbConfigError,
+    has_glob_meta,
+    is_under_path,
+    match_posix_glob,
+    normalize_rel_path,
+)
 
 Severity = Literal["error", "warning", "note"]
 RuleScope = Literal["file", "repo"]
 EmptyBehavior = Literal["error", "warn", "allow"]
 SEVERITY_RANK: Mapping[Severity, int] = MappingProxyType({"note": 0, "warning": 1, "error": 2})
+
+UNUSED_SUPPRESSION_CODE = "PLUMB900"
+DEAD_RULE_CODE = "PLUMB901"
+STALE_CONFIG_CODE = "PLUMB902"
+GOVERNANCE_CODES: frozenset[str] = frozenset(
+    {UNUSED_SUPPRESSION_CODE, DEAD_RULE_CODE, STALE_CONFIG_CODE}
+)
 
 T = TypeVar("T")
 P = TypeVar("P", bound=Hashable)
@@ -73,14 +85,10 @@ _FP = tuple[FileEntry, T]
 
 def _intersects_cones(pattern: str, cones: tuple[str, ...]) -> bool:
     segs = normalize_rel_path(pattern).split("/")
-    pfx = "/".join(takewhile(lambda s: s and not any(c in s for c in "*?["), segs))
+    pfx = "/".join(takewhile(lambda s: s and not has_glob_meta(s), segs))
     if not pfx:
         return True
-    for cone in cones:
-        c = normalize_rel_path(cone)
-        if not c or pfx == c or pfx.startswith(f"{c}/") or c.startswith(f"{pfx}/"):
-            return True
-    return False
+    return any(is_under_path(pfx, cone) or is_under_path(cone, pfx) for cone in cones)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,10 +113,7 @@ class Inventory:
 
     def is_checked_out(self, rel_path: str) -> bool:
         norm = normalize_rel_path(rel_path)
-        return not self.sparse_roots or any(
-            not (c := normalize_rel_path(cone)) or norm == c or norm.startswith(f"{c}/")
-            for cone in self.sparse_roots
-        )
+        return not self.sparse_roots or any(is_under_path(norm, cone) for cone in self.sparse_roots)
 
     def scope_intersects_sparse(self, scope: FileScope | None) -> bool:
         if not self.sparse_roots or scope is None:
@@ -125,19 +130,19 @@ class Inventory:
         under = normalize_rel_path(scope.under) if scope and scope.under else ""
         inc, exc = (scope.include_globs, scope.exclude_globs) if scope else ((), ())
         sfx, out = tuple(s.lower() for s in suffixes), []
-        for e in self.files:
-            rp = e.rel_path
-            if under and rp != under and not rp.startswith(f"{under}/"):
+        for entry in self.files:
+            rel_path = entry.rel_path
+            if under and not is_under_path(rel_path, under):
                 continue
-            if sfx and not rp.lower().endswith(sfx):
+            if sfx and not rel_path.lower().endswith(sfx):
                 continue
-            if inc and not any(match_posix_glob(rp, p) for p in inc):
+            if inc and not any(match_posix_glob(rel_path, p) for p in inc):
                 continue
-            if exc and (hits := [p for p in exc if match_posix_glob(rp, p)]):
+            if exc and (hits := [p for p in exc if match_posix_glob(rel_path, p)]):
                 if exclude_hits is not None:
                     exclude_hits.update(hits)
                 continue
-            out.append(e)
+            out.append(entry)
         return out
 
 

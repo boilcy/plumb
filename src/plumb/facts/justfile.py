@@ -50,10 +50,7 @@ def extract_justfile(entry: FileEntry, _inventory: Inventory) -> JustfileFact:
 
     for lineno, line in enumerate(raw_lines, 1):
         if current is not None:
-            if not line.strip():
-                current[2].append(line)
-                continue
-            if line[0].isspace():
+            if not line.strip() or line[0].isspace():
                 current[2].append(line)
                 continue
             flush()

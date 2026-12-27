@@ -19,6 +19,20 @@ def normalize_rel_path(path: str) -> str:
     return "/".join(parts)
 
 
+def has_glob_meta(pattern: str) -> bool:
+    """Return True if pattern contains POSIX glob metacharacters ('*', '?', or '[')."""
+    return any(ch in pattern for ch in "*?[")
+
+
+def is_under_path(path: str, prefix: str) -> bool:
+    """Return True if normalized POSIX path equals or is nested under prefix."""
+    norm_prefix = normalize_rel_path(prefix)
+    if not norm_prefix:
+        return True
+    norm_path = normalize_rel_path(path)
+    return norm_path == norm_prefix or norm_path.startswith(f"{norm_prefix}/")
+
+
 @lru_cache(maxsize=1024)
 def compile_posix_glob(pattern: str) -> re.Pattern[str]:
     """Compile a POSIX path glob into a regex where '*', '?', and '[...]' never cross '/'."""

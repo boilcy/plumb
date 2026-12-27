@@ -6,7 +6,12 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import re
 
-from plumb.core.glob import compile_posix_glob, match_posix_glob, normalize_rel_path
+from plumb.core.glob import (
+    compile_posix_glob,
+    is_under_path,
+    match_posix_glob,
+    normalize_rel_path,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,9 +146,9 @@ def could_match_descendant(rule: IgnoreRule, rel_dir: str) -> bool:
         return True
 
     if rule.base_dir:
-        if norm_dir == rule.base_dir or rule.base_dir.startswith(f"{norm_dir}/"):
+        if is_under_path(rule.base_dir, norm_dir):
             return True
-        if not norm_dir.startswith(f"{rule.base_dir}/"):
+        if not is_under_path(norm_dir, rule.base_dir):
             return False
         rel_under = norm_dir[len(rule.base_dir) + 1 :]
     else:

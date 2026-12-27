@@ -6,16 +6,10 @@ from collections.abc import Sequence
 import re
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError
 from plumb.core.model import Diagnostic, FactReader, Rule
+from plumb.core.validate import compile_regex, require_int, require_str, require_str_list
 from plumb.facts.cpp import CPP_MODULE
-from plumb.rules._common import (
-    compile_regex,
-    make_rule,
-    pop_scope,
-    require_int,
-    require_str_list,
-)
+from plumb.rules._common import has_allow_marker, make_rule, pop_scope
 
 
 def _strip_root(name: str) -> str:
@@ -47,8 +41,7 @@ def make_cpp_forbid_base_classes_rule(
     """Forbid C++ classes or structs from inheriting from disallowed base types."""
     scope = pop_scope(kw)
     specs = require_str_list(forbidden_bases, "forbidden_bases", non_empty=True)
-    if allow_marker is not None and (not isinstance(allow_marker, str) or not allow_marker):
-        raise PlumbConfigError("Parameter 'allow_marker' must be a non-empty string")
+    marker = require_str(allow_marker, "allow_marker") if allow_marker is not None else None
     window = require_int(allow_marker_window, "allow_marker_window", minimum=0)
 
     exact_m: list[tuple[str, str, str]] = []
@@ -77,13 +70,10 @@ def make_cpp_forbid_base_classes_rule(
             for cls in fact.classes:
                 if not (bad := [b for b in cls.bases if is_forb(b)]):
                     continue
-                if allow_marker is not None:
+                if marker is not None:
                     if raw_lines is None:
                         raw_lines = entry.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if any(
-                        allow_marker in ln
-                        for ln in raw_lines[max(0, cls.line - 1 - window) : cls.line]
-                    ):
+                    if has_allow_marker(raw_lines, cls.line, marker, window):
                         continue
                 for base in bad:
                     diags.append(

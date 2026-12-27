@@ -529,7 +529,7 @@ def outer():
 
     assert PythonClass(14, "Child", ("Base",), ("dec",)) in mod.classes
     assert PythonFunction(18, "run", "Child.run", True, ()) in mod.functions
-    assert PythonCall(20, 9, "sp.run", "subprocess.run", False, False) in mod.calls
+    assert PythonCall(20, 9, "sp.run", "subprocess.run", False, False, "Child.run", ()) in mod.calls
     assert any(c.callee == "A" and c.resolved == "pkg.sub.Alpha" for c in mod.calls)
     assert any(c.callee == ".execute" and c.resolved == ".execute" for c in mod.calls)
     assert len(mod.typing_any_refs) == 3
@@ -848,7 +848,7 @@ def test_wave1_modules_strictly_acyclic_even_with_type_checking() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     l1_files = {
         f"plumb.core.{name}": repo_root / f"src/plumb/core/{name}.py"
-        for name in ("glob", "model", "gitignore", "graph")
+        for name in ("glob", "validate", "model", "gitignore", "graph")
     }
     l2_files = {
         f"plumb.facts.{p.stem}": p

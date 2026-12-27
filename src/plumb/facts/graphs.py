@@ -9,12 +9,13 @@ import re
 import sys
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError, match_posix_glob, normalize_rel_path
+from plumb.core.glob import has_glob_meta, match_posix_glob, normalize_rel_path
 from plumb.core.graph import Edge, GraphSource, RelationGraph
 from plumb.core.model import FactReader, FileScope, Query
+from plumb.core.validate import require_bool, require_mapping, require_str, require_str_list
 from plumb.facts.cpp import CPP_MODULE, resolve_cpp_include
 from plumb.facts.python import python_module_facts, resolve_import_base_and_members
-from plumb.facts.structured import TOML_DOC
+from plumb.facts.structured import TOML_DOC, lookup_dotted
 
 _DEP_SPLIT_RE = re.compile(r"[\s\[;<>!=~@,(]")
 _PEP503_RE = re.compile(r"[-_.]+")
@@ -26,27 +27,6 @@ def normalize_pep503(spec: str) -> str:
     """Extract and PEP 503-normalize a package name from a PEP 508 specifier."""
     s = spec.strip()
     return _PEP503_RE.sub("-", _DEP_SPLIT_RE.split(s, maxsplit=1)[0]).lower() if s else ""
-
-
-def _str_tuple(
-    raw: Mapping[str, Any], key: str, default: tuple[str, ...], allowed: tuple[str, ...] = ()
-) -> tuple[str, ...]:
-    if key not in raw:
-        return default
-    val = raw[key]
-    if not isinstance(val, (list, tuple)) or not all(isinstance(x, str) for x in val):
-        raise PlumbConfigError(f"Parameter {key!r} must be a list of strings")
-    if allowed and (bad := [x for x in val if x not in allowed]):
-        raise PlumbConfigError(f"Invalid value(s) for {key!r}: {bad}")
-    return tuple(val)
-
-
-def _validate(raw: Mapping[str, Any], keys: set[str], src: str, scalars: dict[str, type]) -> None:
-    if unknown := sorted(set(raw) - keys):
-        raise PlumbConfigError(f"Unknown parameter(s) for graph source {src!r}: {unknown}")
-    for k, typ in scalars.items():
-        if k in raw and type(raw[k]) is not typ:
-            raise PlumbConfigError(f"Parameter {k!r} must be {typ.__name__}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +44,7 @@ def _match_root(rel: str, roots: tuple[str, ...]) -> tuple[str, str] | None:
         pat = normalize_rel_path(raw)
         if not pat:
             return "", rel
-        if not any(c in pat for c in "*?["):
+        if not has_glob_meta(pat):
             if rel.startswith(f"{pat}/"):
                 return pat, rel[len(pat) + 1 :]
         else:
@@ -75,30 +55,36 @@ def _match_root(rel: str, roots: tuple[str, ...]) -> tuple[str, str] | None:
 
 
 def _parse_py(raw: Mapping[str, Any], scope: FileScope | None) -> PythonGraphParams:
-    sc = {"package_prefix": str, "include_type_checking": bool, "eager_only": bool}
-    _validate(raw, {"src_roots", *sc}, "python", sc)
-    roots = _str_tuple(raw, "src_roots", ("src",))
-    tc, eag = raw.get("include_type_checking", False), raw.get("eager_only", False)
-    return PythonGraphParams(scope, roots, raw.get("package_prefix", ""), tc, eag)
+    require_mapping(
+        raw,
+        "graph source 'python'",
+        allowed_keys=("src_roots", "package_prefix", "include_type_checking", "eager_only"),
+        key_label="parameter",
+    )
+    roots = require_str_list(raw["src_roots"], "src_roots") if "src_roots" in raw else ("src",)
+    pkg_pfx = require_str(raw.get("package_prefix", ""), "package_prefix", non_empty=False)
+    include_tc = require_bool(raw.get("include_type_checking", False), "include_type_checking")
+    eager_only = require_bool(raw.get("eager_only", False), "eager_only")
+    return PythonGraphParams(scope, roots, pkg_pfx, include_tc, eager_only)
 
 
 def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
-    recs, nf = [], {}
+    recs, node_files = [], {}
     for entry, fact in python_module_facts(store, params.scope):
-        if (m := _match_root(entry.rel_path, params.src_roots)) is None:
+        if (matched := _match_root(entry.rel_path, params.src_roots)) is None:
             continue
-        rdir, inner = m
+        root_dir, inner = matched
         pts = list(PurePosixPath(inner).with_suffix("").parts)
         if pts and pts[-1] == "__init__":
             pts.pop()
         mod, pfx = ".".join(pts), params.package_prefix
         if not pts or (pfx and mod != pfx and not mod.startswith(f"{pfx}.")):
             continue
-        nf.setdefault(mod, []).append(entry.rel_path)
-        recs.append((mod, rdir, fact))
+        node_files.setdefault(mod, []).append(entry.rel_path)
+        recs.append((mod, root_dir, fact))
 
-    nodes, stdlib, edges = frozenset(nf), sys.stdlib_module_names, []
-    for mod, rdir, fact in recs:
+    nodes, stdlib, edges = frozenset(node_files), sys.stdlib_module_names, []
+    for mod, root_dir, fact in recs:
         for imp in fact.imports:
             if (imp.in_type_checking and not params.include_type_checking) or (
                 params.eager_only and not imp.eager
@@ -109,18 +95,18 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
                 if imp.in_type_checking
                 else ("import_eager" if imp.eager else "import_lazy")
             )
-            base, members = resolve_import_base_and_members(imp, fact.rel_path, rdir or None)
+            base, members = resolve_import_base_and_members(imp, fact.rel_path, root_dir or None)
 
             def emit(dst: str, internal: bool, syms: str = "") -> None:
-                a: dict[str, str | bool] = {
+                attrs: dict[str, str | bool] = {
                     "internal": internal,
                     "stdlib": dst.split(".", 1)[0] in stdlib,
                     "eager": imp.eager,
                     "in_type_checking": imp.in_type_checking,
                 }
                 if syms:
-                    a["symbols"] = syms
-                edges.append(Edge(mod, dst, kind, fact.rel_path, imp.line, imp.col, a))
+                    attrs["symbols"] = syms
+                edges.append(Edge(mod, dst, kind, fact.rel_path, imp.line, imp.col, attrs))
 
             if not imp.names:
                 if base is not None:
@@ -135,7 +121,7 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
             elif base is None:
                 for x in rem:
                     emit(x, False)
-        any_a = {
+        any_attrs = {
             "internal": False,
             "stdlib": True,
             "eager": True,
@@ -143,9 +129,9 @@ def _build_py(store: FactReader, params: PythonGraphParams) -> RelationGraph:
             "symbols": "typing.Any",
         }
         for ln, col in fact.typing_any_refs:
-            edges.append(Edge(mod, "typing.Any", "symbol_ref", fact.rel_path, ln, col, any_a))
+            edges.append(Edge(mod, "typing.Any", "symbol_ref", fact.rel_path, ln, col, any_attrs))
     return RelationGraph(
-        "python", nodes, {k: tuple(sorted(v)) for k, v in nf.items()}, tuple(edges)
+        "python", nodes, {k: tuple(sorted(v)) for k, v in node_files.items()}, tuple(edges)
     )
 
 
@@ -157,38 +143,55 @@ class CppGraphParams:
 
 
 def _parse_cpp(raw: Mapping[str, Any], scope: FileScope | None) -> CppGraphParams:
-    _validate(raw, {"include_roots", "include_kinds"}, "cpp", {})
-    kinds = _str_tuple(raw, "include_kinds", _CPP_KINDS, _CPP_KINDS)
-    return CppGraphParams(scope, _str_tuple(raw, "include_roots", ()), kinds)
+    require_mapping(
+        raw,
+        "graph source 'cpp'",
+        allowed_keys=("include_roots", "include_kinds"),
+        key_label="parameter",
+    )
+    roots = (
+        require_str_list(raw["include_roots"], "include_roots") if "include_roots" in raw else ()
+    )
+    kinds = (
+        require_str_list(raw["include_kinds"], "include_kinds", allowed=_CPP_KINDS)
+        if "include_kinds" in raw
+        else _CPP_KINDS
+    )
+    return CppGraphParams(scope, roots, kinds)
 
 
 def _build_cpp(store: FactReader, params: CppGraphParams) -> RelationGraph:
     entries, sdirs = store.facts(CPP_MODULE, params.scope), sorted(store.inventory.dirs)
-    roots_l: list[str] = []
-    for raw_r in params.include_roots:
-        nr = normalize_rel_path(raw_r)
-        is_g = any(c in nr for c in "*?[")
-        roots_l.extend([d for d in sdirs if match_posix_glob(d, nr)] if is_g else [nr])
-    roots, allowed = tuple(dict.fromkeys(roots_l)), set(params.include_kinds)
+    roots_list: list[str] = []
+    for raw_root in params.include_roots:
+        nr = normalize_rel_path(raw_root)
+        roots_list.extend(
+            [d for d in sdirs if match_posix_glob(d, nr)] if has_glob_meta(nr) else [nr]
+        )
+    roots, allowed = tuple(dict.fromkeys(roots_list)), set(params.include_kinds)
     nodes, edges = frozenset(e.rel_path for e, _ in entries), []
     for entry, fact in entries:
-        rp = entry.rel_path
+        rel_path = entry.rel_path
         for inc in fact.includes:
-            kk = "macro" if inc.is_macro else ("system" if inc.is_system else "local")
-            if kk not in allowed:
+            inc_kind = "macro" if inc.is_macro else ("system" if inc.is_system else "local")
+            if inc_kind not in allowed:
                 continue
             dst, ok = (
                 (f"<macro:{inc.header}>", False)
                 if inc.is_macro
-                else resolve_cpp_include(inc.header, rp, inc.is_system, roots, store.inventory)
+                else resolve_cpp_include(
+                    inc.header, rel_path, inc.is_system, roots, store.inventory
+                )
             )
-            a: dict[str, str | bool] = {
+            attrs: dict[str, str | bool] = {
                 "internal": ok,
                 "raw": inc.header,
                 "is_system": inc.is_system,
                 "is_macro": inc.is_macro,
             }
-            edges.append(Edge(rp, dst, f"include_{kk}", rp, inc.line, attrs=a))
+            edges.append(
+                Edge(rel_path, dst, f"include_{inc_kind}", rel_path, inc.line, attrs=attrs)
+            )
     return RelationGraph("cpp", nodes, {p: (p,) for p in nodes}, tuple(edges))
 
 
@@ -199,54 +202,68 @@ class PyprojectGraphParams:
 
 
 def _parse_pyp(raw: Mapping[str, Any], scope: FileScope | None) -> PyprojectGraphParams:
-    _validate(raw, {"edge_kinds"}, "pyproject", {})
-    return PyprojectGraphParams(scope, _str_tuple(raw, "edge_kinds", _PYP_KINDS, _PYP_KINDS))
-
-
-def _nested(data: Any, *keys: str) -> Any:
-    for k in keys:
-        data = data.get(k) if isinstance(data, Mapping) else None
-    return data
+    require_mapping(
+        raw,
+        "graph source 'pyproject'",
+        allowed_keys=("edge_kinds",),
+        key_label="parameter",
+    )
+    kinds = (
+        require_str_list(raw["edge_kinds"], "edge_kinds", allowed=_PYP_KINDS)
+        if "edge_kinds" in raw
+        else _PYP_KINDS
+    )
+    return PyprojectGraphParams(scope, kinds)
 
 
 def _build_pyp(store: FactReader, params: PyprojectGraphParams) -> RelationGraph:
-    parsed, nf = [], {}
+    parsed, node_files = [], {}
     for entry in store.iter_files(params.scope, suffixes=("pyproject.toml",)):
         if PurePosixPath(entry.rel_path).name != "pyproject.toml":
             continue
         if not isinstance(data := store.fact(TOML_DOC, entry.rel_path).data, Mapping):
             continue
-        rn = _nested(data, "project", "name")
-        node = normalize_pep503(rn) if isinstance(rn, str) and rn.strip() else entry.rel_path
-        nf.setdefault(node, []).append(entry.rel_path)
+        _, raw_name = lookup_dotted(data, "project.name")
+        node = (
+            normalize_pep503(raw_name)
+            if isinstance(raw_name, str) and raw_name.strip()
+            else entry.rel_path
+        )
+        node_files.setdefault(node, []).append(entry.rel_path)
         parsed.append((node, entry.rel_path, data))
-    nodes, allowed, edges = frozenset(nf), set(params.edge_kinds), []
+    nodes, allowed, edges = frozenset(node_files), set(params.edge_kinds), []
 
-    def add(node: str, rel: str, specs: Any, kind: str, **ex: str) -> None:
-        for s in specs if isinstance(specs, list) else ():
-            if isinstance(s, str) and (dst := normalize_pep503(s)):
-                a: dict[str, str | bool] = {"internal": dst in nodes, "raw": s, **ex}
-                edges.append(Edge(node, dst, kind, rel, attrs=a))
+    def add(node: str, rel: str, specs: Any, kind: str, **extra: str) -> None:
+        for spec in specs if isinstance(specs, list) else ():
+            if isinstance(spec, str) and (dst := normalize_pep503(spec)):
+                attrs: dict[str, str | bool] = {"internal": dst in nodes, "raw": spec, **extra}
+                edges.append(Edge(node, dst, kind, rel, attrs=attrs))
 
     for node, rel, data in parsed:
         if "dep_runtime" in allowed:
-            add(node, rel, _nested(data, "project", "dependencies"), "dep_runtime")
-        opt = _nested(data, "project", "optional-dependencies")
+            add(node, rel, lookup_dotted(data, "project.dependencies")[1], "dep_runtime")
+        _, opt = lookup_dotted(data, "project.optional-dependencies")
         if "dep_optional" in allowed and isinstance(opt, Mapping):
-            for k in sorted(opt):
-                add(node, rel, opt[k], "dep_optional", extra=str(k))
-        if "dep_group" in allowed and isinstance(grps := data.get("dependency-groups"), Mapping):
-            for k in sorted(grps):
-                add(node, rel, grps[k], "dep_group", group=str(k))
-        ms = _nested(data, "tool", "uv", "workspace", "members")
-        if "workspace_member" in allowed and isinstance(ms, list):
-            for m in ms:
-                if isinstance(m, str):
+            for key in sorted(opt):
+                add(node, rel, opt[key], "dep_optional", extra=str(key))
+        if "dep_group" in allowed and isinstance(groups := data.get("dependency-groups"), Mapping):
+            for key in sorted(groups):
+                add(node, rel, groups[key], "dep_group", group=str(key))
+        _, members = lookup_dotted(data, "tool.uv.workspace.members")
+        if "workspace_member" in allowed and isinstance(members, list):
+            for member in members:
+                if isinstance(member, str):
                     edges.append(
-                        Edge(node, m, "workspace_member", rel, attrs={"internal": False, "raw": m})
+                        Edge(
+                            node,
+                            member,
+                            "workspace_member",
+                            rel,
+                            attrs={"internal": False, "raw": member},
+                        )
                     )
     return RelationGraph(
-        "pyproject", nodes, {k: tuple(sorted(v)) for k, v in nf.items()}, tuple(edges)
+        "pyproject", nodes, {k: tuple(sorted(v)) for k, v in node_files.items()}, tuple(edges)
     )
 
 

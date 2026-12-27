@@ -1,121 +1,22 @@
-"""Syntactic Python call-ban rule (`python.forbid_calls`) built on shared PYTHON_AST."""
+"""Syntactic Python call-ban rule (`python.forbid_calls`) consuming shared PYTHON_MODULE."""
 
 from __future__ import annotations
 
-import ast
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import re
 from typing import Any
 
-from plumb.core.glob import PlumbConfigError
 from plumb.core.model import Diagnostic, FactReader, Rule
-from plumb.facts.python import PYTHON_AST
-from plumb.rules._common import (
+from plumb.core.validate import (
     compile_regex,
-    make_rule,
-    pop_scope,
     require_bool,
     require_int,
+    require_mapping,
     require_str_list,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _CallSite:
-    line: int
-    col: int
-    callee: str
-    resolved: str
-    eager: bool
-    fn_qual: str | None
-    kwargs: Mapping[str, Any]
-
-
-def _dotted(expr: ast.expr) -> str:
-    parts: list[str] = []
-    cur: ast.expr = expr
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    if isinstance(cur, ast.Name):
-        return ".".join((cur.id, *reversed(parts)))
-    return f".{parts[0]}" if parts else ""
-
-
-def _collect_calls(
-    tree: ast.Module,
-) -> tuple[list[_CallSite], dict[str, set[str]], dict[str, set[str]]]:
-    sites: list[_CallSite] = []
-    fn_callees: dict[str, set[str]] = {}
-    by_short: dict[str, set[str]] = {}
-    t_als: set[str] = set()
-
-    def is_tc(e: ast.expr) -> bool:
-        return (isinstance(e, ast.Name) and e.id == "TYPE_CHECKING") or (
-            isinstance(e, ast.Attribute)
-            and e.attr == "TYPE_CHECKING"
-            and isinstance(e.value, ast.Name)
-            and e.value.id in (t_als | {"typing"})
-        )
-
-    def visit(
-        n: ast.AST, eager: bool, sc: tuple[str, ...], als: dict[str, str], cur_q: str | None
-    ) -> None:
-        if isinstance(n, ast.Import):
-            for a in n.names:
-                b = a.asname or a.name.split(".", 1)[0]
-                als[b] = a.name if a.asname else b
-                if a.name in ("typing", "typing_extensions"):
-                    t_als.add(a.asname or a.name)
-            return
-        if isinstance(n, ast.ImportFrom):
-            for a in n.names:
-                if a.name != "*":
-                    als[a.asname or a.name] = f"{n.module}.{a.name}" if n.module else a.name
-            return
-        if isinstance(n, ast.Call) and (cal := _dotted(n.func)):
-            hd, sep, tl = cal.partition(".")
-            res = cal if cal.startswith(".") or hd not in als else f"{als[hd]}{sep}{tl}"
-            kw_lit = {
-                k.arg: k.value.value
-                for k in n.keywords
-                if k.arg and isinstance(k.value, ast.Constant)
-            }
-            sites.append(_CallSite(n.lineno, n.col_offset + 1, cal, res, eager, cur_q, kw_lit))
-            if cur_q is not None:
-                fn_callees.setdefault(cur_q, set()).add(cal.rsplit(".", 1)[-1])
-        if isinstance(n, ast.ClassDef):
-            ca, cs = dict(als), (*sc, n.name)
-            for ch in ast.iter_child_nodes(n):
-                visit(ch, eager, cs, ca, cur_q)
-            return
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            qn = ".".join((*sc, n.name))
-            fn_callees.setdefault(qn, set())
-            by_short.setdefault(n.name, set()).add(qn)
-            a = n.args
-            for e in (*n.decorator_list, *a.defaults, *a.kw_defaults, n.returns):
-                if e is not None:
-                    visit(e, eager, sc, als, cur_q)
-            fa, fs = dict(als), (*sc, n.name)
-            for s in n.body:
-                visit(s, False, fs, fa, qn)
-            return
-        if isinstance(n, ast.Lambda):
-            for ch in ast.iter_child_nodes(n):
-                visit(ch, False, sc, dict(als), cur_q)
-            return
-        if isinstance(n, ast.If) and is_tc(n.test):
-            for s in n.orelse:
-                visit(s, eager, sc, als, cur_q)
-            return
-        for ch in ast.iter_child_nodes(n):
-            visit(ch, eager, sc, als, cur_q)
-
-    visit(tree, True, (), {}, None)
-    return sites, fn_callees, by_short
+from plumb.facts.python import PythonCall, python_module_facts
+from plumb.rules._common import make_rule, pop_scope
 
 
 def _compile_target(spec: str, name: str) -> tuple[str, str | re.Pattern[str]]:
@@ -126,20 +27,33 @@ def _compile_target(spec: str, name: str) -> tuple[str, str | re.Pattern[str]]:
     )
 
 
-def _matches_call(s: _CallSite, sp: tuple[str, str | re.Pattern[str]]) -> bool:
-    kind, val = sp
+def _matches_call(call: PythonCall, spec: tuple[str, str | re.Pattern[str]]) -> bool:
+    kind, val = spec
     if kind == "regex":
         assert isinstance(val, re.Pattern)
-        return val.search(s.resolved) is not None or val.search(s.callee) is not None
+        return val.search(call.resolved) is not None or val.search(call.callee) is not None
     assert isinstance(val, str)
     if val.startswith("."):
-        return s.resolved.endswith(val) or s.callee.endswith(val)
+        return call.resolved.endswith(val) or call.callee.endswith(val)
     return (
-        s.resolved == val
-        or s.callee == val
-        or s.resolved.startswith(f"{val}.")
-        or s.callee.startswith(f"{val}.")
+        call.resolved == val
+        or call.callee == val
+        or call.resolved.startswith(f"{val}.")
+        or call.callee.startswith(f"{val}.")
     )
+
+
+def _matches_function(
+    short: str, qual: str, fn_specs: Sequence[tuple[str, str | re.Pattern[str]]]
+) -> bool:
+    for kind, val in fn_specs:
+        if kind == "regex":
+            assert isinstance(val, re.Pattern)
+            if val.search(short) or val.search(qual):
+                return True
+        elif short == val or qual == val or qual.endswith(f".{val}"):
+            return True
+    return False
 
 
 def make_python_forbid_calls_rule(
@@ -153,71 +67,82 @@ def make_python_forbid_calls_rule(
     allow_when_kwargs: Mapping[str, Any] | None = None,
     **kw: Any,
 ) -> Rule:
-    """Forbid specified Python call targets using shared PYTHON_AST with alias resolution."""
+    """Forbid specified Python call targets using shared PYTHON_MODULE with alias resolution."""
     scope = pop_scope(kw)
     call_specs = tuple(
-        _compile_target(s, "calls") for s in require_str_list(calls, "calls", non_empty=True)
+        _compile_target(s, "calls")
+        for s in require_str_list(calls, "calls", non_empty=True, allow_blank=False)
     )
     eager_flag = require_bool(eager_only, "eager_only")
     fn_specs = tuple(
-        _compile_target(s, "in_functions") for s in require_str_list(in_functions, "in_functions")
+        _compile_target(s, "in_functions")
+        for s in require_str_list(in_functions, "in_functions", allow_blank=False)
     )
     depth = require_int(shallow_helper_depth, "shallow_helper_depth", minimum=0)
-    if allow_when_kwargs is not None and not isinstance(allow_when_kwargs, Mapping):
-        raise PlumbConfigError("Parameter 'allow_when_kwargs' must be a table/mapping")
-    req_kw = dict(allow_when_kwargs or {})
-
-    def fn_ok(short: str, qual: str) -> bool:
-        for k, v in fn_specs:
-            if k == "regex":
-                assert isinstance(v, re.Pattern)
-                if v.search(short) or v.search(qual):
-                    return True
-            elif short == v or qual == v or qual.endswith(f".{v}"):
-                return True
-        return False
+    req_kw = (
+        dict(require_mapping(allow_when_kwargs, "Parameter 'allow_when_kwargs'"))
+        if allow_when_kwargs is not None
+        else {}
+    )
 
     def check(store: FactReader) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
-        for entry, af in store.facts(PYTHON_AST, scope):
-            if af.tree is None:
+        for entry, mod in python_module_facts(store, scope):
+            if mod.syntax_error is not None:
                 continue
-            sites, fn_callees, by_short = _collect_calls(af.tree)
+            live_calls = [c for c in mod.calls if not c.in_type_checking]
             active_fns: set[str] | None = None
             if fn_specs:
-                seeds = {q for s, qs in by_short.items() for q in qs if fn_ok(s, q)}
+                by_short: dict[str, set[str]] = {}
+                fn_callees: dict[str, set[str]] = {}
+                for fn in mod.functions:
+                    by_short.setdefault(fn.name, set()).add(fn.qualname)
+                    fn_callees.setdefault(fn.qualname, set())
+                for call in live_calls:
+                    if call.enclosing_function is not None:
+                        fn_callees.setdefault(call.enclosing_function, set()).add(
+                            call.callee.rsplit(".", 1)[-1]
+                        )
+                seeds = {
+                    qual
+                    for short, quals in by_short.items()
+                    for qual in quals
+                    if _matches_function(short, qual, fn_specs)
+                }
                 active_fns = set(seeds)
                 q_bfs: deque[tuple[str, int]] = deque((s, 0) for s in sorted(seeds))
                 while depth > 0 and q_bfs:
-                    cur, d = q_bfs.popleft()
-                    if d >= depth:
+                    cur, dist = q_bfs.popleft()
+                    if dist >= depth:
                         continue
-                    for cs in sorted(fn_callees.get(cur, ())):
-                        for nxt in sorted(by_short.get(cs, ())):
+                    for callee_short in sorted(fn_callees.get(cur, ())):
+                        for nxt in sorted(by_short.get(callee_short, ())):
                             if nxt not in active_fns:
                                 active_fns.add(nxt)
-                                q_bfs.append((nxt, d + 1))
+                                q_bfs.append((nxt, dist + 1))
 
-            for site in sites:
-                if (eager_flag and not site.eager) or (
-                    active_fns is not None and site.fn_qual not in active_fns
+            for call in live_calls:
+                if (eager_flag and not call.eager) or (
+                    active_fns is not None and call.enclosing_function not in active_fns
                 ):
                     continue
-                if not any(_matches_call(site, sp) for sp in call_specs):
+                if not any(_matches_call(call, sp) for sp in call_specs):
                     continue
-                if req_kw and all(
-                    k in site.kwargs and site.kwargs[k] == v and type(site.kwargs[k]) is type(v)
-                    for k, v in req_kw.items()
-                ):
-                    continue
+                if req_kw:
+                    kw_map = dict(call.literal_kwargs)
+                    if all(
+                        k in kw_map and kw_map[k] == v and type(kw_map[k]) is type(v)
+                        for k, v in req_kw.items()
+                    ):
+                        continue
                 diags.append(
                     Diagnostic(
                         code,
                         entry.rel_path,
-                        f"forbidden call {site.resolved!r}",
-                        site.line,
-                        site.col,
-                        subject=f"call:{site.resolved}",
+                        f"forbidden call {call.resolved!r}",
+                        call.line,
+                        call.col,
+                        subject=f"call:{call.resolved}",
                     )
                 )
         return diags
@@ -226,7 +151,7 @@ def make_python_forbid_calls_rule(
         id,
         code,
         "Forbid disallowed Python function/method calls.",
-        ("python.ast",),
+        ("python.module",),
         check,
         kw,
         scope="file",

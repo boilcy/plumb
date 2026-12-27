@@ -1,57 +1,30 @@
-"""Shared parameter validation and rule construction helpers for L3 rules."""
+"""Shared rule scope, metadata, allow-marker, and construction helpers for L3 rules."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import re
 from typing import Any
 
 from plumb.core.glob import PlumbConfigError, compile_posix_glob
 from plumb.core.model import Diagnostic, FactReader, FileScope, Rule, RuleScope, Severity
+from plumb.core.validate import (
+    require_bool,
+    require_choice,
+    require_str,
+    require_str_list,
+)
 
 _VALID_SEVERITIES = frozenset({"error", "warning", "note"})
 
 
-def compile_regex(pattern: str, *, param_name: str) -> re.Pattern[str]:
-    """Compile a regex pattern, converting re.error into PlumbConfigError."""
-    if not isinstance(pattern, str) or not pattern:
-        raise PlumbConfigError(f"Parameter {param_name!r} must contain non-empty regex strings")
-    try:
-        return re.compile(pattern)
-    except re.error as exc:
-        raise PlumbConfigError(f"Invalid regex for {param_name!r} ({pattern!r}): {exc}") from exc
-
-
-def require_str_list(val: Any, name: str, *, non_empty: bool = False) -> tuple[str, ...]:
-    """Validate that val is a list/tuple of strings (never a bare string)."""
-    if isinstance(val, (str, bytes)) or not isinstance(val, Sequence):
-        raise PlumbConfigError(f"Parameter {name!r} must be a list of strings")
-    if not all(isinstance(x, str) for x in val):
-        raise PlumbConfigError(f"Parameter {name!r} entries must be strings")
-    out = tuple(val)
-    if non_empty and not out:
-        raise PlumbConfigError(f"Parameter {name!r} must not be empty")
-    return out
-
-
 def parse_severity(severity: Any) -> Severity:
-    if not isinstance(severity, str) or severity not in _VALID_SEVERITIES:
-        raise PlumbConfigError(f"Invalid severity {severity!r} (expected: error, warning, note)")
-    return severity  # type: ignore[return-value]
+    return require_choice(severity, "severity", _VALID_SEVERITIES)  # type: ignore[return-value]
 
 
-def require_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise PlumbConfigError(f"Parameter {name!r} must be a boolean")
-    return val
-
-
-def require_int(val: Any, name: str, *, minimum: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise PlumbConfigError(f"Parameter {name!r} must be an integer")
-    if minimum is not None and val < minimum:
-        raise PlumbConfigError(f"Parameter {name!r} must be >= {minimum}")
-    return val
+def has_allow_marker(lines: Sequence[str], line_no: int, marker: str, window: int) -> bool:
+    """Return True if marker appears on line_no or within the preceding ``window`` lines."""
+    start = max(0, line_no - 1 - window)
+    return any(marker in line for line in lines[start:line_no])
 
 
 def parse_scope(
@@ -61,8 +34,8 @@ def parse_scope(
     exclude_globs: Sequence[str] = (),
 ) -> FileScope | None:
     """Validate FileScope parameters and pre-compile globs for fail-fast config errors."""
-    if under is not None and not isinstance(under, str):
-        raise PlumbConfigError("Parameter 'under' must be a string")
+    if under is not None:
+        require_str(under, "under", non_empty=False)
     inc = require_str_list(include_globs, "include_globs")
     exc = require_str_list(exclude_globs, "exclude_globs")
     for pat in (*inc, *exc):
@@ -79,10 +52,9 @@ def pop_scope(kw: dict[str, Any]) -> FileScope | None:
 
 
 def pop_meta(kw: dict[str, Any]) -> tuple[str, str, str, Severity, bool]:
-    desc, rat, hint = kw.pop("description", ""), kw.pop("rationale", ""), kw.pop("fix_hint", "")
-    for n, v in (("description", desc), ("rationale", rat), ("fix_hint", hint)):
-        if not isinstance(v, str):
-            raise PlumbConfigError(f"Parameter {n!r} must be a string")
+    desc = require_str(kw.pop("description", ""), "description", non_empty=False)
+    rat = require_str(kw.pop("rationale", ""), "rationale", non_empty=False)
+    hint = require_str(kw.pop("fix_hint", ""), "fix_hint", non_empty=False)
     return (
         desc,
         rat,

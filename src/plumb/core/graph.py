@@ -47,6 +47,27 @@ class GraphSource:
     parse_params: Callable[[Mapping[str, Any], FileScope | None], Hashable]
 
 
+def is_internal_edge(edge: Edge, graph: RelationGraph) -> bool:
+    """Return True if edge targets an internal node of graph."""
+    val = edge.attrs.get("internal")
+    return bool(val) if isinstance(val, bool) else (edge.dst in graph.nodes)
+
+
+def collapse_node(node: str, depth: int, *, source: str | None = None) -> str:
+    """Collapse a graph node identifier to at most ``depth`` hierarchy segments.
+
+    Splits on '.' only for dotted Python module names (never on file extensions in
+    'cpp', 'pyproject', or POSIX paths containing '/').
+    """
+    if source == "python":
+        sep = "."
+    elif source is not None or "/" in node:
+        sep = "/"
+    else:
+        sep = "."
+    return sep.join(node.split(sep)[:depth])
+
+
 def _normalize_adj(
     adjacency: Mapping[str, Iterable[str]],
 ) -> tuple[list[str], dict[str, tuple[str, ...]]]:
@@ -227,4 +248,25 @@ def project_graph(
         adj.setdefault(psrc, set()).add(pdst)
         adj.setdefault(pdst, set())
         witnesses.setdefault((psrc, pdst), edge)
+    return adj, witnesses
+
+
+def internal_adjacency(
+    graph: RelationGraph, *, depth: int | None = None, drop_self: bool = True
+) -> tuple[dict[str, set[str]], dict[tuple[str, str], Edge]]:
+    """Build internal adjacency and first-edge witnesses, optionally collapsed to ``depth``."""
+    internal = tuple(
+        edge
+        for edge in graph.edges
+        if is_internal_edge(edge, graph) and (not drop_self or edge.src != edge.dst)
+    )
+    if depth is not None:
+        sub = RelationGraph(graph.source, graph.nodes, graph.node_files, internal)
+        return project_graph(sub, lambda n: collapse_node(n, depth, source=graph.source))
+    adj: dict[str, set[str]] = {n: set() for n in graph.nodes}
+    witnesses: dict[tuple[str, str], Edge] = {}
+    for edge in internal:
+        adj.setdefault(edge.src, set()).add(edge.dst)
+        adj.setdefault(edge.dst, set())
+        witnesses.setdefault((edge.src, edge.dst), edge)
     return adj, witnesses

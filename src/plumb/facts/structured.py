@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 import tomllib
+from types import MappingProxyType
 from typing import Any, Literal
 
 from plumb.core.glob import PlumbConfigError
@@ -19,6 +21,17 @@ class StructuredDocFact:
     data: Any
     error: str | None
     backend: Literal["tomllib", "json", "pyyaml"]
+
+
+def lookup_dotted(data: Any, key: str) -> tuple[bool, Any]:
+    """Traverse a dotted key path across nested mappings, returning ``(found, value)``."""
+    cur = data
+    for part in key.split("."):
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return False, None
+    return True, cur
 
 
 def _extract_toml(entry: FileEntry, _inventory: Inventory) -> StructuredDocFact:
@@ -67,4 +80,12 @@ YAML_DOC: Extractor[StructuredDocFact] = Extractor(
     id="structured.yaml",
     fn=_extract_yaml,
     suffixes=(".yaml", ".yml"),
+)
+
+STRUCTURED_BY_FORMAT: Mapping[str, Extractor[StructuredDocFact]] = MappingProxyType(
+    {"toml": TOML_DOC, "json": JSON_DOC, "yaml": YAML_DOC}
+)
+
+STRUCTURED_BY_SUFFIX: Mapping[str, Extractor[StructuredDocFact]] = MappingProxyType(
+    {".toml": TOML_DOC, ".json": JSON_DOC, ".yaml": YAML_DOC, ".yml": YAML_DOC}
 )
