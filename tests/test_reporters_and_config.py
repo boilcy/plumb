@@ -12,10 +12,11 @@ import pytest
 import plumb
 from plumb.app.cli import main
 from plumb.app.config import LoadedConfig, load_config_into_engine
+from plumb.core.baseline import diagnostic_fingerprint
 from plumb.core.engine import FactStore, PlumbConfigError, PlumbEngine, repo_rule
 from plumb.app.reporters import SARIF_SCHEMA, SARIF_VERSION, format_json, format_sarif, format_text
 from plumb.testing import make_repo
-from plumb.core.types import Diagnostic, Rule, RunResult, Suppression
+from plumb.core.types import Diagnostic, Rule, RuleStats, RunResult, Suppression
 
 
 def _make_sample_result(
@@ -26,6 +27,7 @@ def _make_sample_result(
     unused_suppressions: tuple[Suppression, ...] = (),
     rules_executed: tuple[str, ...] = ("demo.rule_a",),
     files_scanned: int = 3,
+    rule_stats: tuple[RuleStats, ...] = (),
 ) -> RunResult:
     return RunResult(
         repo_root=tmp_path,
@@ -34,6 +36,7 @@ def _make_sample_result(
         unused_suppressions=unused_suppressions,
         rules_executed=rules_executed,
         files_scanned=files_scanned,
+        rule_stats=rule_stats,
     )
 
 
@@ -97,19 +100,34 @@ def test_format_text_diagnostics_and_verbose(tmp_path: Path) -> None:
         message="minor warning",
         rule_id="arch.warn",
     )
-    res = _make_sample_result(tmp_path, diagnostics=(d1, d2), files_scanned=4)
+    res = _make_sample_result(
+        tmp_path,
+        diagnostics=(d1, d2),
+        files_scanned=4,
+        rule_stats=(
+            RuleStats(
+                rule_id="arch.no_ros",
+                code="ARCH001",
+                files_inspected=4,
+                diagnostics_emitted=1,
+            ),
+        ),
+    )
 
     concise = format_text(res, verbose=False)
     lines = concise.splitlines()
     assert lines[0] == "pkg/bad.py:12:5: ARCH001 disallowed import 'rclpy'"
-    assert lines[1] == "README.md: ARCH002 minor warning"
+    assert lines[1] == "  fix: Remove the rclpy import."
+    assert lines[2] == "README.md: ARCH002 minor warning"
     assert "rationale:" not in concise
-    assert "fix:" not in concise
+    assert "rule stats:" not in concise
     assert lines[-1] == "plumb: FAILED (1 rule(s), 4 file(s) scanned, 2 violation(s), 1 error(s))"
 
     verbose = format_text(res, verbose=True)
     assert "  rationale: SDK must stay ROS-free." in verbose
     assert "  fix: Remove the rclpy import." in verbose
+    assert "rule stats:" in verbose
+    assert "  ARCH001 arch.no_ros: 4 file(s) inspected, 1 diagnostic(s)" in verbose
 
 
 def test_format_text_warning_only_reports_ok(tmp_path: Path) -> None:
@@ -210,17 +228,20 @@ def test_format_sarif_v210_schema(tmp_path: Path) -> None:
     assert r0["ruleId"] == "P001"
     assert r0["level"] == "error"
     assert r0["message"]["text"] == "forbidden symbol"
+    assert r0["partialFingerprints"] == {"plumb/v1": diagnostic_fingerprint(d1)}
     loc0 = r0["locations"][0]["physicalLocation"]
     assert loc0["artifactLocation"]["uri"] == "src/foo.py"
     assert loc0["region"] == {"startLine": 10, "startColumn": 4}
 
     r1 = results[1]
     assert r1["level"] == "warning"
+    assert r1["partialFingerprints"] == {"plumb/v1": diagnostic_fingerprint(d2)}
     assert r1["locations"][0]["physicalLocation"]["region"] == {"startLine": 20}
 
     r2 = results[2]
     assert r2["ruleId"] == "P002"
     assert r2["level"] == "note"
+    assert r2["partialFingerprints"] == {"plumb/v1": diagnostic_fingerprint(d3)}
     loc2 = r2["locations"][0]["physicalLocation"]
     assert loc2["artifactLocation"]["uri"] == "."
     assert "region" not in loc2
@@ -379,6 +400,74 @@ reason = "   "
     )
     with pytest.raises(PlumbConfigError, match="reason"):
         load_config_into_engine(PlumbEngine(), repo_blank)
+
+
+def test_load_config_rejects_unknown_keys(tmp_path: Path) -> None:
+    repo_top = make_repo(
+        tmp_path / "top",
+        {"plumb.toml": "[unknown_section]\nfoo = 1\n"},
+    )
+    with pytest.raises(PlumbConfigError, match="Unknown top-level key"):
+        load_config_into_engine(PlumbEngine(), repo_top)
+
+    repo_plumb = make_repo(
+        tmp_path / "plumb_tbl",
+        {"plumb.toml": "[plumb]\nstrict_supression = true\n"},
+    )
+    with pytest.raises(PlumbConfigError, match=r"Unknown key\(s\) in \[plumb\]"):
+        load_config_into_engine(PlumbEngine(), repo_plumb)
+
+    repo_sup = make_repo(
+        tmp_path / "sup",
+        {
+            "plumb.toml": (
+                "[[suppressions]]\n"
+                'code = "E001"\n'
+                'path_glob = "src/**"\n'
+                'reason = "waived"\n'
+                'extra_typo = "boom"\n'
+            ),
+        },
+    )
+    with pytest.raises(PlumbConfigError, match=r"suppressions\[0\]: unknown key"):
+        load_config_into_engine(PlumbEngine(), repo_sup)
+
+
+def test_load_config_resolves_plugin_paths_relative_to_config_dir_then_repo_root(
+    tmp_path: Path,
+) -> None:
+    plugin_a = (
+        "from plumb.core.engine import FactStore, repo_rule\n"
+        "from plumb.core.types import Diagnostic\n"
+        "@repo_rule('cfg.a', code='CFGA')\n"
+        "def rule_a(_store: FactStore) -> list[Diagnostic]:\n"
+        "    return [Diagnostic(code='CFGA', path='a.txt', message='from config dir')]\n"
+        "RULES = [rule_a]\n"
+    )
+    plugin_b = (
+        "from plumb.core.engine import FactStore, repo_rule\n"
+        "from plumb.core.types import Diagnostic\n"
+        "@repo_rule('cfg.b', code='CFGB')\n"
+        "def rule_b(_store: FactStore) -> list[Diagnostic]:\n"
+        "    return [Diagnostic(code='CFGB', path='b.txt', message='from repo root')]\n"
+        "RULES = [rule_b]\n"
+    )
+    repo = make_repo(
+        tmp_path,
+        {
+            "configs/plumb.toml": '[plumb]\nplugins = ["local_plugin.py", "tools/root_plugin.py"]\n',
+            "configs/local_plugin.py": plugin_a,
+            "tools/root_plugin.py": plugin_b,
+            "README.md": "# ok\n",
+        },
+    )
+    engine = PlumbEngine()
+    load_config_into_engine(engine, repo, config_path=repo / "configs" / "plumb.toml")
+    res = engine.run(repo)
+    assert [(d.code, d.message) for d in res.diagnostics] == [
+        ("CFGA", "from config dir"),
+        ("CFGB", "from repo root"),
+    ]
 
 
 def test_load_config_plugin_file_with_register(tmp_path: Path) -> None:
@@ -604,3 +693,83 @@ def test_cli_list_rules(
     assert cli_lines[0].startswith("CLI001\tcli.forbid_bad\t[repo]")
     assert "Forbid bad.txt files" in cli_lines[0]
     assert cli_lines[1].startswith("CLI002\tcli.always_ok\t[repo]")
+
+
+def test_cli_check_fail_on_severity_and_invalid_regex_and_rule_crash(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plugin_src = """
+from plumb.core.engine import FactStore, repo_rule
+from plumb.core.types import Diagnostic
+
+@repo_rule("sev.warn", code="W001")
+def emit_warning(store: FactStore) -> list[Diagnostic]:
+    store.iter_files()
+    return [Diagnostic(code="W001", path="a.py", severity="warning", message="warn msg")]
+
+@repo_rule("sev.note", code="N001")
+def emit_note(store: FactStore) -> list[Diagnostic]:
+    store.iter_files()
+    return [Diagnostic(code="N001", path="a.py", severity="note", message="note msg")]
+
+RULES = [emit_warning, emit_note]
+"""
+    repo = make_repo(
+        tmp_path / "sev",
+        {
+            "plumb.toml": '[plumb]\nplugins = ["sev_plugin.py"]\n',
+            "sev_plugin.py": plugin_src,
+            "a.py": "x = 1\n",
+        },
+    )
+
+    # Warning-only passes on default --fail-on error, fails on --fail-on warning/note.
+    assert main(["check", str(repo), "--rule", "W001"]) == 0
+    assert "plumb: OK" in capsys.readouterr().out
+    assert main(["check", str(repo), "--rule", "W001", "--fail-on", "warning"]) == 1
+    assert "plumb: FAILED" in capsys.readouterr().out
+    assert main(["check", str(repo), "--rule", "W001", "--fail-on", "note"]) == 1
+    capsys.readouterr()
+
+    # Note-only passes on error and warning, fails on note.
+    assert main(["check", str(repo), "--rule", "N001", "--fail-on", "warning"]) == 0
+    capsys.readouterr()
+    assert main(["check", str(repo), "--rule", "N001", "--fail-on", "note"]) == 1
+    assert "plumb: FAILED" in capsys.readouterr().out
+
+    # Invalid regex in plumb.toml returns exit code 2 (not traceback).
+    bad_re_repo = make_repo(
+        tmp_path / "bad_re",
+        {
+            "plumb.toml": (
+                "[[rules]]\n"
+                'id = "docs.bad"\n'
+                'code = "DOC999"\n'
+                'type = "docs.forbidden_patterns"\n'
+                'pattern = "[unclosed"\n'
+            ),
+            "README.md": "# hi\n",
+        },
+    )
+    assert main(["check", str(bad_re_repo)]) == 2
+    assert "config error" in capsys.readouterr().err
+
+    # Crashing plugin rule returns exit code 2 with rule ID in stderr.
+    crash_repo = make_repo(
+        tmp_path / "crash",
+        {
+            "plumb.toml": '[plumb]\nplugins = ["crash_plugin.py"]\n',
+            "crash_plugin.py": (
+                "from plumb.core.engine import FactStore, repo_rule\n"
+                "@repo_rule('plugin.crash', code='CR001')\n"
+                "def boom(_store: FactStore):\n"
+                "    raise ValueError('kaboom')\n"
+                "RULES = [boom]\n"
+            ),
+        },
+    )
+    assert main(["check", str(crash_repo)]) == 2
+    err = capsys.readouterr().err
+    assert "plugin.crash" in err
+    assert "kaboom" in err

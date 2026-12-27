@@ -148,6 +148,40 @@ def test_cli_graph_mermaid_and_dot_on_multimodule_repo(
     assert "config error" in capsys.readouterr().err
 
 
+def test_cli_graph_loads_plumb_toml_exclusions_and_explicit_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = make_repo(
+        tmp_path,
+        {
+            "plumb.toml": '[plumb]\nextra_exclude_dirs = ["generated"]\n',
+            "alt.toml": '[plumb]\nextra_exclude_dirs = ["legacy"]\n',
+            "src/demo/__init__.py": "",
+            "src/demo/core.py": "VALUE = 1\n",
+            "src/demo/app.py": "from demo.core import VALUE\n",
+            "src/demo/generated/__init__.py": "",
+            "src/demo/generated/stub.py": "from demo.core import VALUE\n",
+            "src/demo/legacy/__init__.py": "",
+            "src/demo/legacy/old.py": "from demo.core import VALUE\n",
+        },
+    )
+
+    assert main(["graph", str(repo), "--package-prefix", "demo"]) == 0
+    out_default = capsys.readouterr().out
+    assert "demo.app" in out_default
+    assert "demo.legacy.old" in out_default
+    assert "demo.generated.stub" not in out_default
+
+    assert main(["graph", str(repo), "--config", "alt.toml", "--package-prefix", "demo"]) == 0
+    out_alt = capsys.readouterr().out
+    assert "demo.generated.stub" in out_alt
+    assert "demo.legacy.old" not in out_alt
+
+    assert main(["graph", str(repo), "--config", "missing.toml"]) == 2
+    assert "config error" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------
 # plumb check --audit-rules (Reflexion Absence PLUMB901)
 # ---------------------------------------------------------------------------
@@ -193,6 +227,12 @@ RULES = [active_rule, dead_rule]
     assert "PLUMB901" in out_text
     assert "audit.dead" in out_text
     assert "audit.active" not in out_text
+
+    # With --audit-rules --fail-on warning: PLUMB901 warning causes exit code 1.
+    assert main(["check", str(repo), "--audit-rules", "--fail-on", "warning"]) == 1
+    out_strict = capsys.readouterr().out
+    assert "PLUMB901" in out_strict
+    assert "plumb: FAILED" in out_strict
 
     # With --audit-rules in JSON mode: PLUMB901 diagnostic and rule_stats present.
     assert main(["check", str(repo), "--audit-rules", "--format", "json"]) == 0

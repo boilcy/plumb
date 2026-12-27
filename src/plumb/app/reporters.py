@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from plumb._version import __version__
-from plumb.core.types import Diagnostic, RuleStats, RunResult, Suppression
-
-if TYPE_CHECKING:
-    from plumb.core.baseline import BaselineEntry
+from plumb.core.baseline import BaselineEntry, diagnostic_fingerprint
+from plumb.core.types import Diagnostic, RuleStats, RunResult, Severity, Suppression
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 
+_SEVERITY_RANK: dict[Severity, int] = {"note": 0, "warning": 1, "error": 2}
 
-def format_text(result: RunResult, *, verbose: bool = False) -> str:
+
+def result_passes(result: RunResult, *, fail_on: Severity = "error") -> bool:
+    """Return True if no active diagnostic meets or exceeds ``fail_on`` severity."""
+    threshold = _SEVERITY_RANK[fail_on]
+    return not any(_SEVERITY_RANK[d.severity] >= threshold for d in result.diagnostics)
+
+
+def format_text(
+    result: RunResult,
+    *,
+    verbose: bool = False,
+    fail_on: Severity = "error",
+) -> str:
     """Format a RunResult as human-readable terminal text."""
     suppressed_part = f", {len(result.suppressed)} suppressed" if result.suppressed else ""
     frozen_part = f", {len(result.frozen)} frozen" if result.frozen else ""
@@ -31,13 +42,12 @@ def format_text(result: RunResult, *, verbose: bool = False) -> str:
     else:
         for diag in result.diagnostics:
             lines.append(diag.format_text())
-            if verbose:
-                if diag.rationale:
-                    lines.append(f"  rationale: {diag.rationale}")
-                if diag.fix_hint:
-                    lines.append(f"  fix: {diag.fix_hint}")
+            if verbose and diag.rationale:
+                lines.append(f"  rationale: {diag.rationale}")
+            if diag.fix_hint:
+                lines.append(f"  fix: {diag.fix_hint}")
 
-        status = "OK" if result.ok else "FAILED"
+        status = "OK" if result_passes(result, fail_on=fail_on) else "FAILED"
         n_diags = len(result.diagnostics)
         n_errors = sum(1 for d in result.diagnostics if d.severity == "error")
         lines.append(
@@ -50,6 +60,15 @@ def format_text(result: RunResult, *, verbose: bool = False) -> str:
             f"plumb: {len(result.resolved_baseline)} baseline entry/entries resolved; "
             "run 'plumb check --baseline <file> --update-baseline' to shrink baseline"
         )
+
+    if verbose and result.rule_stats:
+        lines.append("rule stats:")
+        for stat in result.rule_stats:
+            lines.append(
+                f"  {stat.code} {stat.rule_id}: "
+                f"{stat.files_inspected} file(s) inspected, "
+                f"{stat.diagnostics_emitted} diagnostic(s)"
+            )
 
     return "\n".join(lines)
 
@@ -94,10 +113,10 @@ def _rule_stats_to_dict(stat: RuleStats) -> dict[str, Any]:
     }
 
 
-def format_json(result: RunResult) -> str:
+def format_json(result: RunResult, *, fail_on: Severity = "error") -> str:
     """Format a RunResult as deterministic pretty-printed JSON."""
     payload: dict[str, Any] = {
-        "ok": result.ok,
+        "ok": result_passes(result, fail_on=fail_on),
         "repo_root": str(result.repo_root),
         "files_scanned": result.files_scanned,
         "rules_executed": list(result.rules_executed),
@@ -137,6 +156,7 @@ def _sarif_result_entry(diag: Diagnostic) -> dict[str, Any]:
         "level": diag.severity,
         "message": {"text": diag.message},
         "locations": [{"physicalLocation": physical_location}],
+        "partialFingerprints": {"plumb/v1": diagnostic_fingerprint(diag)},
     }
     props: dict[str, str] = {}
     if diag.rule_id:

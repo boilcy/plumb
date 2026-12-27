@@ -18,6 +18,11 @@ from plumb.core.engine import PlumbConfigError, PlumbEngine
 from plumb.core.types import Derived, Extractor, Rule, Suppression
 
 _EMPTY_FACTORIES: Mapping[str, Callable[..., Rule]] = MappingProxyType({})
+_VALID_TOP_LEVEL_KEYS = frozenset({"plumb", "rules", "suppressions"})
+_VALID_PLUMB_KEYS = frozenset(
+    {"exclude_dirs", "extra_exclude_dirs", "plugins", "strict_suppressions", "detect_sparse"}
+)
+_VALID_SUPPRESSION_KEYS = frozenset({"code", "path_glob", "reason"})
 _RESERVED_RULE_KEYS = frozenset(
     {"id", "code", "type", "description", "rationale", "fix_hint", "params"}
 )
@@ -80,7 +85,12 @@ def _parse_bool(table: Mapping[str, Any], key: str, *, default: bool, context: s
     return value
 
 
-def _load_plugin_module(spec_str: str, repo_root: Path) -> ModuleType:
+def _load_plugin_module(
+    spec_str: str,
+    repo_root: Path,
+    *,
+    config_dir: Path | None = None,
+) -> ModuleType:
     repo_root_str = str(repo_root)
     added_to_path = False
     if repo_root_str not in sys.path:
@@ -91,8 +101,14 @@ def _load_plugin_module(spec_str: str, repo_root: Path) -> ModuleType:
         is_file_spec = spec_str.endswith(".py") or "/" in spec_str or "\\" in spec_str
         if is_file_spec:
             raw_path = Path(spec_str)
-            plugin_path = raw_path if raw_path.is_absolute() else (repo_root / raw_path)
-            plugin_path = plugin_path.resolve()
+            if raw_path.is_absolute():
+                plugin_path = raw_path.resolve()
+            else:
+                plugin_path = (repo_root / raw_path).resolve()
+                if config_dir is not None:
+                    config_candidate = (config_dir / raw_path).resolve()
+                    if config_candidate.is_file():
+                        plugin_path = config_candidate
             if not plugin_path.is_file():
                 raise PlumbConfigError(f"Plugin file not found: {spec_str!r} ({plugin_path})")
             digest = hashlib.sha256(str(plugin_path).encode("utf-8")).hexdigest()[:12]
@@ -127,8 +143,10 @@ def _register_plugin(
     spec_str: str,
     repo_root: Path,
     factories: dict[str, Callable[..., Rule]],
+    *,
+    config_dir: Path | None = None,
 ) -> None:
-    module = _load_plugin_module(spec_str, repo_root)
+    module = _load_plugin_module(spec_str, repo_root, config_dir=config_dir)
 
     extra_factories = getattr(module, "RULE_FACTORIES", None)
     if extra_factories is not None:
@@ -276,6 +294,9 @@ def _parse_suppressions(raw_list: Any) -> tuple[Suppression, ...]:
         ctx = f"suppressions[{idx}]"
         if not isinstance(item, dict):
             raise PlumbConfigError(f"{ctx} must be a table")
+        unknown_sup = sorted(set(item) - _VALID_SUPPRESSION_KEYS)
+        if unknown_sup:
+            raise PlumbConfigError(f"{ctx}: unknown key(s): {', '.join(unknown_sup)}")
         code = item.get("code")
         path_glob = item.get("path_glob")
         reason = item.get("reason")
@@ -321,9 +342,19 @@ def load_config_into_engine(
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise PlumbConfigError(f"Failed to parse {resolved_config}: {exc}") from exc
 
+    unknown_top = sorted(set(raw) - _VALID_TOP_LEVEL_KEYS)
+    if unknown_top:
+        raise PlumbConfigError(
+            f"Unknown top-level key(s) in {resolved_config}: {', '.join(unknown_top)}"
+        )
+
     plumb_tbl = raw.get("plumb", {})
     if not isinstance(plumb_tbl, dict):
         raise PlumbConfigError("[plumb] must be a table")
+
+    unknown_plumb = sorted(set(plumb_tbl) - _VALID_PLUMB_KEYS)
+    if unknown_plumb:
+        raise PlumbConfigError(f"Unknown key(s) in [plumb]: {', '.join(unknown_plumb)}")
 
     exclude_dirs = (
         _parse_str_list(plumb_tbl, "exclude_dirs", context="[plumb]")
@@ -345,7 +376,13 @@ def load_config_into_engine(
 
     factories = dict(rule_factories)
     for plugin_spec in plugins:
-        _register_plugin(engine, plugin_spec, resolved_root, factories)
+        _register_plugin(
+            engine,
+            plugin_spec,
+            resolved_root,
+            factories,
+            config_dir=resolved_config.parent,
+        )
 
     rules_raw = raw.get("rules", [])
     if not isinstance(rules_raw, list):

@@ -10,7 +10,7 @@ import sys
 
 from plumb._version import __version__
 from plumb.app.config import load_config_into_engine
-from plumb.app.reporters import format_json, format_sarif, format_text
+from plumb.app.reporters import format_json, format_sarif, format_text, result_passes
 from plumb.core.engine import FactStore, PlumbConfigError, PlumbEngine
 from plumb.core.scanner import scan_repo
 from plumb.core.types import Rule
@@ -78,7 +78,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="store_true",
         default=False,
-        help="Include rationale and fix hints in text output.",
+        help="Include rationale and per-rule coverage stats in text output.",
+    )
+    check_parser.add_argument(
+        "--fail-on",
+        choices=("error", "warning", "note"),
+        default="error",
+        dest="fail_on",
+        help="Minimum diagnostic severity that causes a non-zero exit code (default: error).",
     )
     check_parser.add_argument(
         "--strict-suppressions",
@@ -149,6 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=".",
         type=Path,
         help="Repository root directory (default: current directory).",
+    )
+    graph_parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to plumb.toml configuration file.",
     )
     graph_parser.add_argument(
         "--src-root",
@@ -282,14 +295,14 @@ def _cmd_check(args: argparse.Namespace) -> int:
         save_baseline(shrunk, resolved_baseline_path)
 
     if args.output_format == "json":
-        output = format_json(result)
+        output = format_json(result, fail_on=args.fail_on)
     elif args.output_format == "sarif":
         output = format_sarif(result)
     else:
-        output = format_text(result, verbose=args.verbose)
+        output = format_text(result, verbose=args.verbose, fail_on=args.fail_on)
 
     print(output)
-    return 0 if result.ok else 1
+    return 0 if result_passes(result, fail_on=args.fail_on) else 1
 
 
 def _cmd_freeze(args: argparse.Namespace) -> int:
@@ -328,7 +341,19 @@ def _cmd_graph(args: argparse.Namespace) -> int:
     if not repo_root.is_dir():
         raise PlumbConfigError(f"Repository root is not a directory: {repo_root}")
 
-    inventory = scan_repo(repo_root)
+    engine, factories = _default_engine_and_factories()
+    loaded = load_config_into_engine(
+        engine,
+        repo_root,
+        config_path=args.config,
+        rule_factories=factories,
+    )
+    inventory = scan_repo(
+        repo_root,
+        exclude_dirs=loaded.exclude_dirs,
+        extra_exclude_dirs=loaded.extra_exclude_dirs,
+        detect_sparse=loaded.detect_sparse,
+    )
     store = FactStore(inventory, {PYTHON_MODULE_EXTRACTOR.id: PYTHON_MODULE_EXTRACTOR}, {})
     graph = build_python_import_graph(
         store,
